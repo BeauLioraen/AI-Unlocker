@@ -1656,6 +1656,36 @@ fn is_cockpit_tools_image(image: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
+fn is_quotty_image(image: &std::path::Path) -> bool {
+    image
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("quotty.exe"))
+}
+
+#[cfg(windows)]
+fn authorize_quotty_target(
+    host: &str,
+    port: u16,
+    is_connect: bool,
+    active: &[crate::paid::PaidApp],
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp::{ChatGptDesktop, ClaudeCode, ClaudeDesktop, CodexCli, CodexVscode};
+    if !is_connect || port != 443 {
+        return None;
+    }
+    let norm = host.trim().trim_end_matches('.');
+    let candidates: &[crate::paid::PaidApp] = if norm.eq_ignore_ascii_case("chatgpt.com") {
+        &[ChatGptDesktop, CodexCli, CodexVscode]
+    } else if norm.eq_ignore_ascii_case("api.anthropic.com") {
+        &[ClaudeDesktop, ClaudeCode]
+    } else {
+        return None;
+    };
+    candidates.iter().copied().find(|app| active.contains(app))
+}
+
+#[cfg(windows)]
 fn classify_paid_image(
     image: &std::path::Path,
     active: &[crate::paid::PaidApp],
@@ -2657,10 +2687,23 @@ enum PaidClientDecision {
     Deny,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn authorize_paid_pid_with<F>(
     pid: u32,
     active: &[crate::paid::PaidApp],
+    lookup: F,
+) -> PaidClientDecision
+where
+    F: FnMut(u32) -> Option<(PathBuf, Option<u32>, Option<u64>)>,
+{
+    authorize_paid_pid_for_request_with(pid, active, None, lookup)
+}
+
+#[cfg(windows)]
+fn authorize_paid_pid_for_request_with<F>(
+    pid: u32,
+    active: &[crate::paid::PaidApp],
+    target: Option<(&str, u16, bool)>,
     mut lookup: F,
 ) -> PaidClientDecision
 where
@@ -2673,6 +2716,14 @@ where
     let Some((image, parent_pid, created)) = lookup(pid) else {
         return PaidClientDecision::Deny;
     };
+    if is_quotty_image(&image) {
+        return match target.and_then(|(host, port, is_connect)| {
+            authorize_quotty_target(host, port, is_connect, active)
+        }) {
+            Some(app) => PaidClientDecision::Allow(app),
+            None => PaidClientDecision::Deny,
+        };
+    }
     match classify_paid_image(&image, active) {
         Some(app) if app.is_browser() => return PaidClientDecision::Deny,
         Some(app) if active.contains(&app) => return PaidClientDecision::Allow(app),
@@ -2718,6 +2769,9 @@ where
 fn authorize_paid_client(
     client: &TcpStream,
     active: &[crate::paid::PaidApp],
+    host: &str,
+    port: u16,
+    is_connect: bool,
 ) -> (PaidClientDecision, Option<(u32, Option<PathBuf>)>) {
     use crate::paid::PaidApp::{AntigravityCli, AntigravityDesktop};
     let Some(pid) = crate::portcheck::client_pid(client) else {
@@ -2730,6 +2784,13 @@ fn authorize_paid_client(
     let Some(ref img) = image else {
         return (PaidClientDecision::Deny, Some((pid, None)));
     };
+    if is_quotty_image(img) {
+        let decision = match authorize_quotty_target(host, port, is_connect, active) {
+            Some(app) => PaidClientDecision::Allow(app),
+            None => PaidClientDecision::Deny,
+        };
+        return (decision, Some((pid, image)));
+    }
     match classify_paid_image(img, active) {
         Some(app) if app.is_browser() => return (PaidClientDecision::Deny, Some((pid, image))),
         Some(app) if active.contains(&app) => {
@@ -2743,16 +2804,21 @@ fn authorize_paid_client(
     }
 
     let parents = crate::portcheck::parent_pid_map();
-    let decision = authorize_paid_pid_with(pid, active, |id| {
-        let img = if id == pid {
-            image.clone()
-        } else {
-            crate::portcheck::process_image(id)
-        }?;
-        let ppid = parents.get(&id).copied();
-        let created = crate::portcheck::process_creation_time(id);
-        Some((img, ppid, created))
-    });
+    let decision = authorize_paid_pid_for_request_with(
+        pid,
+        active,
+        Some((host, port, is_connect)),
+        |id| {
+            let img = if id == pid {
+                image.clone()
+            } else {
+                crate::portcheck::process_image(id)
+            }?;
+            let ppid = parents.get(&id).copied();
+            let created = crate::portcheck::process_creation_time(id);
+            Some((img, ppid, created))
+        },
+    );
     (decision, Some((pid, image)))
 }
 
@@ -2819,7 +2885,7 @@ fn serve_paid(mut client: TcpStream) {
         Request::Gone => return,
     };
     let active = crate::paid::active_apps();
-    let (decision, info) = authorize_paid_client(&client, &active);
+    let (decision, info) = authorize_paid_client(&client, &active, &host, port, http.is_none());
     match decision {
         PaidClientDecision::Allow(app) => {
             forward_paid(client, &host, port, http.as_deref(), Some(app), &active);
@@ -3473,6 +3539,134 @@ mod tests {
             authorize_paid_pid_with(90, &all_non_browser, |pid| cyclic.get(&pid).cloned()),
             PaidClientDecision::Deny
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quotty_is_restricted_to_active_quota_hosts_without_inheritance() {
+        use crate::paid::PaidApp::{
+            AntigravityCli, AntigravityDesktop, AntigravityIde, ChatGptDesktop, Chrome, ClaudeCode,
+            ClaudeDesktop, CodexCli, CodexVscode, Edge, GeminiDesktop,
+        };
+        use std::collections::HashMap;
+
+        let all_non_browser = [
+            AntigravityDesktop,
+            AntigravityIde,
+            AntigravityCli,
+            ClaudeCode,
+            ClaudeDesktop,
+            CodexCli,
+            CodexVscode,
+            ChatGptDesktop,
+            GeminiDesktop,
+        ];
+        let quotty_path = PathBuf::from(r"C:\Apps\Quotty\quotty.exe");
+        // Must never participate in classify_paid_image (no child inheritance, no FREE-port redirect).
+        assert_eq!(classify_paid_image(&quotty_path, &all_non_browser), None);
+
+        let quotty_only = HashMap::from([(100u32, (quotty_path.clone(), Some(10u32), Some(500u64)))]);
+        let lookup = |pid| quotty_only.get(&pid).cloned();
+
+        // chatgpt.com:443 CONNECT allowed strictly when a Codex/ChatGPT PAID app is active.
+        for app in [ChatGptDesktop, CodexCli, CodexVscode] {
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &[app], Some(("chatgpt.com", 443, true)), lookup),
+                PaidClientDecision::Allow(app)
+            );
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &[app], Some(("CHATGPT.COM.", 443, true)), lookup),
+                PaidClientDecision::Allow(app)
+            );
+        }
+        assert_eq!(
+            authorize_paid_pid_for_request_with(100, &[ClaudeDesktop], Some(("chatgpt.com", 443, true)), lookup),
+            PaidClientDecision::Deny
+        );
+
+        // api.anthropic.com:443 CONNECT allowed strictly when a Claude PAID app is active.
+        for app in [ClaudeDesktop, ClaudeCode] {
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &[app], Some(("api.anthropic.com", 443, true)), lookup),
+                PaidClientDecision::Allow(app)
+            );
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &[app], Some(("API.ANTHROPIC.COM.", 443, true)), lookup),
+                PaidClientDecision::Allow(app)
+            );
+        }
+        assert_eq!(
+            authorize_paid_pid_for_request_with(100, &[ChatGptDesktop], Some(("api.anthropic.com", 443, true)), lookup),
+            PaidClientDecision::Deny
+        );
+
+        // Disallowed hosts denied even with all non-browser PAID apps active.
+        for host in [
+            "api.github.com",
+            "openai.com",
+            "ab.chatgpt.com",
+            "claude.ai",
+            "api.openai.com",
+            "127.0.0.1",
+            "192.168.1.1",
+        ] {
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &all_non_browser, Some((host, 443, true)), lookup),
+                PaidClientDecision::Deny,
+                "expected Deny for {host}"
+            );
+        }
+
+        // Disallowed ports and plain HTTP denied on quota hosts.
+        for host in ["chatgpt.com", "api.anthropic.com"] {
+            for port in [80u16, 8443u16] {
+                assert_eq!(
+                    authorize_paid_pid_for_request_with(100, &all_non_browser, Some((host, port, true)), lookup),
+                    PaidClientDecision::Deny
+                );
+            }
+            assert_eq!(
+                authorize_paid_pid_for_request_with(100, &all_non_browser, Some((host, 443, false)), lookup),
+                PaidClientDecision::Deny
+            );
+        }
+
+        // Only browsers active -> Deny.
+        assert_eq!(
+            authorize_paid_pid_for_request_with(100, &[Chrome, Edge], Some(("chatgpt.com", 443, true)), lookup),
+            PaidClientDecision::Deny
+        );
+
+        // No parent inheritance: quotty.exe spawned by an allowed IDE or VS Code cannot hit arbitrary hosts.
+        for parent_path in [
+            r"C:\Apps\Antigravity IDE\Antigravity IDE.exe",
+            r"D:\Programs\Microsoft VS Code\Code.exe",
+        ] {
+            let under_ide = HashMap::from([
+                (10u32, (PathBuf::from(parent_path), Some(1u32), Some(100u64))),
+                (20u32, (quotty_path.clone(), Some(10u32), Some(200u64))),
+            ]);
+            assert_eq!(
+                authorize_paid_pid_for_request_with(20, &all_non_browser, Some(("api.github.com", 443, true)), |pid| {
+                    under_ide.get(&pid).cloned()
+                }),
+                PaidClientDecision::Deny
+            );
+        }
+
+        // No child inheritance: processes spawned by quotty.exe cannot use PAID proxy.
+        for child_path in [r"C:\Python312\python.exe", r"C:\Windows\System32\cmd.exe"] {
+            let child_of_quotty = HashMap::from([
+                (10u32, (quotty_path.clone(), Some(1u32), Some(100u64))),
+                (20u32, (PathBuf::from(child_path), Some(10u32), Some(200u64))),
+            ]);
+            assert_eq!(
+                authorize_paid_pid_for_request_with(20, &all_non_browser, Some(("chatgpt.com", 443, true)), |pid| {
+                    child_of_quotty.get(&pid).cloned()
+                }),
+                PaidClientDecision::Deny
+            );
+        }
     }
 
     /// Live: what the direct route would dial for each gate host - on Linux the

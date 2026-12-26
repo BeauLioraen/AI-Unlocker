@@ -213,7 +213,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 96 = Gate Claude & third-party telemetry hosts in paid::is_blocked_telemetry_host on settings::telemetry_disable_claude; hedge PAID DoH behind system DNS, throttle host-cache invalidation, and reap idle DoH/DoT pools.
 /// 97 = Block hyphenated Datadog intake hosts (exempting MCP connectors), add native Desktop disableEssentialTelemetry policy, and periodic relay telemetry hygiene.
 /// 98 = Add VS Code telemetry domain filtering, VS Code Crashpad relay hygiene, and CodexVscode PAID proxy allowlist.
-pub const RELAY_VERSION: u32 = 98;
+/// 99 = Allow quotty.exe through PAID loopback proxy strictly for active quota hosts (chatgpt.com, api.anthropic.com on :443).
+pub const RELAY_VERSION: u32 = 99;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
