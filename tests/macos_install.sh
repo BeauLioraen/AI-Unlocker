@@ -18,7 +18,7 @@ check_window() {
 base=AG_2.42.0_macos
 digest=d6b9b517109f672f11d9c38e57d35fb6c0e30dbbadf7449b8dd533140c468aba
 curl -fsSL --retry 3 --max-time 120 --proto '=https' \
-    "https://github.com/confeden/Antigravity/releases/download/v2.42.0/$base.tar.gz" \
+    "https://github.com/confeden/AI-Unlocker/releases/download/v2.42.0/$base.tar.gz" \
     -o "$work/base.tar.gz"
 echo "$digest  $work/base.tar.gz" | shasum -a 256 -c -
 tar -xzf "$work/base.tar.gz" -C "$work" -- "$base"

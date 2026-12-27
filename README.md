@@ -1,10 +1,10 @@
 # AI Unlocker
 
-Утилита локальной сетевой маршрутизации, настройки DNS/прокси и совместимости среды для Windows, Linux и macOS, поддерживающая Antigravity 2.0, Antigravity IDE, Antigravity CLI и расширение Antigravity для VS Code. Настройка выполняется локально один раз для компьютера, а после обновлений клиента локальная конфигурация автоматически восстанавливается.
+Утилита локальной сетевой маршрутизации, настройки DNS/прокси и совместимости среды для Windows, Linux и macOS (ранее Antigravity Unlocker), поддерживающая Antigravity 2.0, Antigravity IDE, Antigravity CLI и расширение Antigravity для VS Code. Настройка выполняется локально один раз для компьютера, а после обновлений клиента локальная конфигурация автоматически восстанавливается.
 
 ## Установка
 
-1. Скачайте установщик `AI_Unlocker_setup-<версия>.exe` в [Releases](https://github.com/confeden/Antigravity/releases), запустите его и откройте **AI Unlocker** из меню «Пуск». Установите Antigravity с [официального сайта](https://antigravity.google/download).
+1. Скачайте установщик `AI_Unlocker_setup-<версия>.exe` в [Releases](https://github.com/confeden/AI-Unlocker/releases), запустите его и откройте **AI Unlocker** из меню «Пуск». Установите Antigravity с [официального сайта](https://antigravity.google/download).
 2. Запустите программу **от имени администратора** (правой кнопкой по файлу). Права администратора требуются для установки локальной сетевой службы и правил DNS; без них применяется только локальная конфигурация клиента.
 3. Нажмите **«Включить всё»** (Antigravity закроется на пару секунд).
 4. Запустите Antigravity, войдите в аккаунт и напишите что-нибудь в чат. Карточка вверху окна станет зелёной: **«Работает. Модель ответила …»**.
@@ -54,13 +54,13 @@ AI Unlocker проверяет GitHub Releases при каждом открыт�
 Для сервера по SSH или если окно не открывается. Команда сама берёт последнюю версию.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/confeden/Antigravity/main/tui.sh | sh
+curl -fsSL https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.sh | sh
 ```
 
 В PowerShell от администратора:
 
 ```powershell
-irm https://raw.githubusercontent.com/confeden/Antigravity/main/tui.ps1 | iex
+irm https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.ps1 | iex
 ```
 
 Стрелки: выбор, Пробел: включить или выключить, `q`: выход.

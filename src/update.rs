@@ -16,16 +16,16 @@ use rustls::{ClientConfig, ClientConnection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const RELEASES_LATEST_URL: &str = "https://github.com/confeden/Antigravity/releases/latest";
+pub const RELEASES_LATEST_URL: &str = "https://github.com/confeden/AI-Unlocker/releases/latest";
 pub const NOVA_DOWNLOAD_URL: &str = "https://nova.gratis/download/#aiunlocker";
 pub const UPDATED_FLAG: &str = "--updated";
 #[cfg(any(unix, test))]
 pub const HANDOFF_FLAG: &str = "--finish-app-update";
 
 const API_HOST: &str = "api.github.com";
-const API_PATH: &str = "/repos/confeden/Antigravity/releases/latest";
+const API_PATH: &str = "/repos/confeden/AI-Unlocker/releases/latest";
 const GITHUB_WEB_HOST: &str = "github.com";
-const GITHUB_LATEST_PATH: &str = "/confeden/Antigravity/releases/latest";
+const GITHUB_LATEST_PATH: &str = "/confeden/AI-Unlocker/releases/latest";
 const NOVA_HOST: &str = "nova.gratis";
 const NOVA_MANIFEST_PATH: &str = "/download/releases.json";
 
@@ -1158,8 +1158,14 @@ fn parse_nova_manifest(bytes: &[u8]) -> Result<ReleaseInfo, String> {
     }
     let releases_base = RELEASES_LATEST_URL
         .strip_suffix("/latest")
-        .unwrap_or("https://github.com/confeden/Antigravity/releases");
-    let html_url = if product.release_url.starts_with("https://github.com/confeden/Antigravity/releases/") {
+        .unwrap_or("https://github.com/confeden/AI-Unlocker/releases");
+    let html_url = if product
+        .release_url
+        .starts_with("https://github.com/confeden/AI-Unlocker/releases/")
+        || product
+            .release_url
+            .starts_with("https://github.com/confeden/Antigravity/releases/")
+    {
         product.release_url
     } else {
         format!("{releases_base}/tag/{tag}")
@@ -1230,29 +1236,40 @@ fn fetch_nova_manifest(etag: Option<&str>) -> Result<SourceFetch, String> {
 }
 
 fn fetch_github_latest_redirect() -> Result<ReleaseInfo, String> {
-    let url = format!("https://{GITHUB_WEB_HOST}{GITHUB_LATEST_PATH}");
-    let resp = https_request("HEAD", &url, &[("Accept", "*/*")], 0, 16 * 1024, IO_TIMEOUT)?;
-    let loc = resp
-        .location
-        .ok_or_else(|| format!("GitHub HEAD returned HTTP {} without Location", resp.status))?;
-    let tag = loc
-        .trim_end_matches('/')
-        .rsplit_once("/releases/tag/")
-        .map(|(_, t)| t.trim())
-        .filter(|t| !t.is_empty() && version_parts(t).is_some())
-        .ok_or_else(|| format!("unexpected GitHub redirect location: {loc}"))?
-        .to_string();
-    Ok(ReleaseInfo {
-        tag_name: tag.clone(),
-        html_url: loc,
-        name: Some(format!("Релиз {tag}")),
-        body: None,
-        published_at: None,
-        prerelease: false,
-        draft: false,
-        prefer_mirror: false,
-        assets: Vec::new(),
-    })
+    let mut url = format!("https://{GITHUB_WEB_HOST}{GITHUB_LATEST_PATH}");
+    for _hop in 0..3 {
+        let (host, port, _) = parse_https_url(&url)?;
+        let resp = https_request("HEAD", &url, &[("Accept", "*/*")], 0, 16 * 1024, IO_TIMEOUT)?;
+        let Some(raw_loc) = resp.location.as_deref() else {
+            return Err(format!("GitHub HEAD returned HTTP {} without Location", resp.status));
+        };
+        let next = resolve_redirect(&host, port, raw_loc)?;
+        if let Some(tag) = next
+            .trim_end_matches('/')
+            .rsplit_once("/releases/tag/")
+            .map(|(_, t)| t.trim())
+            .filter(|t| !t.is_empty() && version_parts(t).is_some())
+        {
+            let tag = tag.to_string();
+            return Ok(ReleaseInfo {
+                tag_name: tag.clone(),
+                html_url: next,
+                name: Some(format!("Релиз {tag}")),
+                body: None,
+                published_at: None,
+                prerelease: false,
+                draft: false,
+                prefer_mirror: false,
+                assets: Vec::new(),
+            });
+        }
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            url = next;
+            continue;
+        }
+        return Err(format!("unexpected GitHub redirect location: {next}"));
+    }
+    Err("too many GitHub redirects resolving latest release".to_string())
 }
 
 fn is_valid_stable(release: &ReleaseInfo) -> Option<[u64; 4]> {
@@ -1585,7 +1602,7 @@ mod tests {
     fn test_release_json_deserialization() {
         let sample = r#"{
             "tag_name": "v2.11.0_4",
-            "html_url": "https://github.com/confeden/Antigravity/releases/tag/v2.11.0_4",
+            "html_url": "https://github.com/confeden/AI-Unlocker/releases/tag/v2.11.0_4",
             "name": "Релиз v2.11.0_4",
             "draft": false,
             "prerelease": false,
@@ -1617,7 +1634,7 @@ mod tests {
                     "state": "ok",
                     "tag": "v999.0.0.2",
                     "published": "2026-12-17",
-                    "release_url": "https://github.com/confeden/Antigravity/releases/tag/v999.0.0.2",
+                    "release_url": "https://github.com/confeden/AI-Unlocker/releases/tag/v999.0.0.2",
                     "prerelease": false,
                     "files": [
                         {
@@ -1647,10 +1664,10 @@ mod tests {
 
         let gh: ReleaseInfo = serde_json::from_value(serde_json::json!({
             "tag_name": "v999.0.0.2",
-            "html_url": "https://github.com/confeden/Antigravity/releases/tag/v999.0.0.2",
+            "html_url": "https://github.com/confeden/AI-Unlocker/releases/tag/v999.0.0.2",
             "assets": [{
                 "name": "AI_Unlocker_setup-999.0.0.2.exe",
-                "browser_download_url": "https://github.com/confeden/Antigravity/releases/download/v999.0.0.2/AI_Unlocker_setup-999.0.0.2.exe",
+                "browser_download_url": "https://github.com/confeden/AI-Unlocker/releases/download/v999.0.0.2/AI_Unlocker_setup-999.0.0.2.exe",
                 "size": 15122168,
                 "digest": "sha256:f108530810bf119975dfd6ef8311c217e7833b0517e4d449bc86b668de5899dc"
             }]
@@ -1669,6 +1686,17 @@ mod tests {
         older_gh.tag_name = "v999.0.0.1".into();
         let chosen = merge_releases(Some(older_gh), Some(nv), false).expect("newer nova wins");
         assert_eq!(chosen.tag_name, "v999.0.0.2");
+
+        // Legacy Antigravity release_url prefix remains accepted
+        let legacy_manifest = manifest.replace(
+            "https://github.com/confeden/AI-Unlocker/releases/",
+            "https://github.com/confeden/Antigravity/releases/",
+        );
+        let legacy_nv = parse_nova_manifest(legacy_manifest.as_bytes()).expect("legacy url parses");
+        assert_eq!(
+            legacy_nv.html_url,
+            "https://github.com/confeden/Antigravity/releases/tag/v999.0.0.2"
+        );
     }
 
     #[test]
@@ -1684,8 +1712,8 @@ mod tests {
         assert!(parse_https_url("http://nova.gratis/x").is_err());
         assert!(parse_https_url("https://user@nova.gratis/x").is_err());
         assert_eq!(
-            resolve_redirect("github.com", 443, "/confeden/Antigravity/releases/tag/v2.41.1").unwrap(),
-            "https://github.com/confeden/Antigravity/releases/tag/v2.41.1"
+            resolve_redirect("github.com", 443, "/confeden/AI-Unlocker/releases/tag/v2.41.1").unwrap(),
+            "https://github.com/confeden/AI-Unlocker/releases/tag/v2.41.1"
         );
         assert!(resolve_redirect("github.com", 443, "http://evil.example/x").is_err());
 
