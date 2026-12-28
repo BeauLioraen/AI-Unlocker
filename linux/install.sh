@@ -34,6 +34,8 @@ if [ -f "$STAGE/icon.png" ] || [ -f "$APP_DIR/icon.png" ]; then
     ICON_LINE="Icon=$APP_DIR/icon.png"
 fi
 
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+
 DESKTOP_FILE="$DESKTOP_DIR/ag-unlocker.desktop"
 # Desktop Entry has its own quoting rules, including a second layer for Exec.
 EXEC_PATH=$(printf '%s' "$APP_DIR/launch.sh" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
@@ -42,9 +44,10 @@ cat >"$DESKTOP_TMP" <<EOF
 Type=Application
 Version=1.0
 Name=AI Unlocker
-Comment=Разблокировать Antigravity 2.0 / IDE / CLI
+Comment=Разблокировать AI-приложения (Antigravity, Claude, ChatGPT, Gemini)
 Exec=bash "$EXEC_PATH"
 $ICON_LINE
+StartupWMClass=ag-unlocker
 Terminal=false
 Categories=Utility;
 StartupNotify=false
@@ -53,6 +56,8 @@ chmod 0644 "$DESKTOP_TMP"
 mv -fT "$STAGE/launch.sh" "$APP_DIR/launch.sh"
 if [ -f "$STAGE/icon.png" ]; then
     mv -fT "$STAGE/icon.png" "$APP_DIR/icon.png"
+    mkdir -p "$ICON_DIR"
+    cp -f "$APP_DIR/icon.png" "$ICON_DIR/ag-unlocker.png"
 fi
 if [ -f "$STAGE/NotoSans-OFL.txt" ]; then
     mv -fT "$STAGE/NotoSans-OFL.txt" "$APP_DIR/NotoSans-OFL.txt"
@@ -63,6 +68,7 @@ mv -fT "$STAGE/ag_unlocker" "$APP_DIR/ag_unlocker"
 # Mark trusted where the toolkit supports it, and refresh the menu database.
 gio set "$DESKTOP_FILE" metadata::trusted true 2>/dev/null || true
 update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" 2>/dev/null || true
 
 if [ "${1:-}" = --update ]; then
     exit 0

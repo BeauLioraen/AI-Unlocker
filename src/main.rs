@@ -19,7 +19,7 @@ use std::time::Duration;
 
 mod asar;
 mod background;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod browser_web;
 mod canary;
 mod dns;
@@ -695,7 +695,7 @@ pub fn install_label(install: &Path) -> &'static str {
 }
 
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(code) = browser_web::dispatch() {
         std::process::exit(code);
     }

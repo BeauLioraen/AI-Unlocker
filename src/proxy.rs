@@ -129,7 +129,6 @@ fn adopt(port: u16) {
     adopt_port_slot(&PORT, &port_file(), DEFAULT_PORT, port);
 }
 
-#[cfg(not(target_os = "linux"))]
 fn adopt_paid(port: u16) {
     adopt_port_slot(&PAID_PORT, &paid_port_file(), DEFAULT_PAID_PORT, port);
 }
@@ -2473,7 +2472,7 @@ pub fn run_paid() -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    fn listen() -> io::Result<(UnixListener, File)> {
+    fn listen_unix() -> io::Result<(UnixListener, File)> {
         let uid = unsafe { libc::geteuid() };
         let dir = crate::paid_linux::runtime_dir()?;
         let lock = OpenOptions::new()
@@ -2515,7 +2514,7 @@ pub fn run_paid() -> Result<(), String> {
         Ok((UnixListener::bind(path)?, lock))
     }
 
-    fn serve(mut client: UnixStream) -> io::Result<()> {
+    fn serve_unix(mut client: UnixStream) -> io::Result<()> {
         serve_paid_linux(
             &mut client,
             UnixStream::try_clone,
@@ -2524,23 +2523,299 @@ pub fn run_paid() -> Result<(), String> {
         )
     }
 
-    let (listener, _lock) = listen().map_err(|error| error.to_string())?;
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                thread::spawn(move || {
-                    if let Err(error) = serve(stream) {
-                        if !matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) {
-                            crate::dns_forwarder::log_proxy(&format!("PAID Unix socket: {error}"));
+    // Keep the existing Unix socket for bwrap sandboxes running alongside the
+    // authenticated loopback TCP listener used by VS Code extensions.
+    thread::spawn(|| {
+        let Ok((listener, _lock)) = listen_unix() else {
+            return;
+        };
+        for stream in listener.incoming() {
+            match stream {
+                Ok(stream) => {
+                    thread::spawn(move || {
+                        if let Err(error) = serve_unix(stream) {
+                            if !matches!(
+                                error.kind(),
+                                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                            ) {
+                                crate::dns_forwarder::log_proxy(&format!("PAID Unix socket: {error}"));
+                            }
                         }
-                    }
-                });
+                    });
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => {
+                    crate::dns_forwarder::log_proxy(&format!("PAID Unix socket: {error}"));
+                    break;
+                }
             }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.to_string()),
         }
+    });
+
+    let mut said: Option<crate::gate::Blocker> = None;
+    let listener = loop {
+        match bind_from_slot(
+            paid_port(),
+            &PAID_FALLBACK_PORTS,
+            "paid_proxy",
+            adopt_paid,
+        ) {
+            Ok(listener) => {
+                if said.is_some() {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "локальный прокси PAID поднялся на порту {}",
+                        paid_port()
+                    ));
+                    crate::gate::set_blocker("paid_proxy", None);
+                }
+                break listener;
+            }
+            Err(blocker) => {
+                if said.as_ref() != Some(&blocker) {
+                    crate::dns_forwarder::log_proxy(&format!(
+                        "paid proxy not started: не занять {} — {} ({})",
+                        blocker.addr,
+                        blocker.error,
+                        blocker_cause_text(&blocker.cause, &blocker.by)
+                    ));
+                    said = Some(blocker.clone());
+                }
+                crate::gate::set_blocker("paid_proxy", Some(blocker));
+                thread::sleep(REBIND_EVERY);
+            }
+        }
+    };
+    PAID_BOUND.store(true, std::sync::atomic::Ordering::Relaxed);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        thread::spawn(move || serve_paid_linux_tcp(stream));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_vscode_host_exe(image: &std::path::Path) -> bool {
+    let Some(name) = image.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "code" | "code-insiders" | "code-oss" | "codium" | "cursor" | "windsurf"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_openai_chatgpt_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    for domain in [
+        "openai.com",
+        "chatgpt.com",
+        "chatgpt-staging.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
+    ] {
+        if h == domain || h.ends_with(&format!(".{domain}")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_antigravity_vscode_image(image: &std::path::Path, has_vscode_ancestor: bool) -> bool {
+    let norm = image.to_string_lossy().to_ascii_lowercase();
+    let Some(name) = image.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if name == "agy" && norm.contains("/.gemini/bin/") {
+        return true;
+    }
+    if name.starts_with("language_server")
+        && (norm.contains("/.vscode") || norm.contains("/extensions/google.google-antigravity-"))
+    {
+        return true;
+    }
+    if (name == "agy" || name == ".agy-agunlocker-original")
+        && has_vscode_ancestor
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_codex_vscode_image(image: &std::path::Path) -> bool {
+    let norm = image.to_string_lossy().to_ascii_lowercase();
+    let Some(name) = image.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if matches!(
+        name.as_str(),
+        "codex" | "codex-exec-server" | "codex-code-mode-host" | "codex-voice-host"
+    ) {
+        return true;
+    }
+    norm.contains("/extensions/openai.chatgpt-")
+}
+
+#[cfg(target_os = "linux")]
+fn authorize_linux_paid_chain(
+    images: &[std::path::PathBuf],
+    active: &[crate::paid::PaidApp],
+    host: &str,
+) -> Option<crate::paid::PaidApp> {
+    use crate::paid::PaidApp;
+    let first = images.first()?;
+    let has_vscode_ancestor = images.iter().skip(1).any(|p| is_linux_vscode_host_exe(p));
+    let any_vscode = is_linux_vscode_host_exe(first) || has_vscode_ancestor;
+
+    if active.contains(&PaidApp::AntigravityVscode)
+        && images
+            .iter()
+            .any(|p| is_linux_antigravity_vscode_image(p, has_vscode_ancestor))
+    {
+        return Some(PaidApp::AntigravityVscode);
+    }
+    if active.contains(&PaidApp::CodexVscode) {
+        if images.iter().any(|p| is_linux_codex_vscode_image(p)) {
+            return Some(PaidApp::CodexVscode);
+        }
+        if any_vscode && is_linux_openai_chatgpt_host(host) {
+            return Some(PaidApp::CodexVscode);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_chain(start_pid: u32, uid: u32) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    const MAX_DEPTH: usize = 12;
+    let mut images = Vec::new();
+    let mut cur = start_pid;
+    for _ in 0..MAX_DEPTH {
+        if cur <= 1 {
+            break;
+        }
+        let proc_dir = format!("/proc/{cur}");
+        if !std::fs::metadata(&proc_dir).is_ok_and(|m| m.uid() == uid) {
+            break;
+        }
+        if let Ok(exe) = std::fs::read_link(format!("{proc_dir}/exe")) {
+            let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+            images.push(canon);
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("{proc_dir}/stat")) else {
+            break;
+        };
+        let Some(ppid) = crate::paid_linux::parse_proc_stat_ppid(&stat) else {
+            break;
+        };
+        if ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    images
+}
+
+#[cfg(target_os = "linux")]
+fn log_blocked_linux_paid_client(pid: Option<u32>, image: Option<&std::path::Path>, host: &str, port: u16) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    const BLOCKED_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+    const MAX_LOG_KEYS: usize = 128;
+    static SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+    let name = image
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string());
+    let key = image
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let pid_text = pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+    let now = Instant::now();
+    let map = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    let should_log = if let Ok(mut guard) = map.lock() {
+        if guard
+            .get(&key)
+            .is_some_and(|prev| now.duration_since(*prev) < BLOCKED_LOG_COOLDOWN)
+        {
+            false
+        } else {
+            if guard.len() >= MAX_LOG_KEYS {
+                guard.retain(|_, ts| now.duration_since(*ts) < BLOCKED_LOG_COOLDOWN);
+            }
+            if guard.len() < MAX_LOG_KEYS {
+                guard.insert(key, now);
+            }
+            true
+        }
+    } else {
+        true
+    };
+    if should_log {
+        crate::dns_forwarder::log_proxy(&format!(
+            "PAID отказ: процесс не в списке разрешённых ({name}, pid={pid_text}) -> {host}:{port}"
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_paid_linux_tcp(mut client: TcpStream) {
+    client.set_read_timeout(Some(REQUEST_IDLE)).ok();
+    client.set_write_timeout(Some(REQUEST_IDLE)).ok();
+    let (host, port, http) = match read_request(&mut client, true) {
+        Request::Connect(host, port) => (host, port, None),
+        Request::Http(host, port, head) => (host, port, Some(head)),
+        Request::Malformed => {
+            client.write_all(RESP_NOT_ALLOWED).ok();
+            return;
+        }
+        Request::Gone => return,
+    };
+    let active = crate::paid_linux_entries::persistent_paid_apps();
+    if active.is_empty() {
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    let peer_port = match client.peer_addr() {
+        Ok(addr) if addr.ip().is_loopback() => addr.port(),
+        _ => {
+            client.write_all(RESP_BAD_GATEWAY).ok();
+            return;
+        }
+    };
+    let local_port = client.local_addr().map_or_else(|_| paid_port(), |a| a.port());
+    let uid = unsafe { libc::geteuid() };
+    let pid = crate::paid_linux::find_loopback_peer_pid(peer_port, local_port, uid);
+    let images = pid.map(|p| linux_process_chain(p, uid)).unwrap_or_default();
+    if authorize_linux_paid_chain(&images, &active, &host).is_none() {
+        log_blocked_linux_paid_client(pid, images.first().map(std::path::PathBuf::as_path), &host, port);
+        client.write_all(RESP_BAD_GATEWAY).ok();
+        return;
+    }
+    client.set_read_timeout(None).ok();
+    if should_bypass_paid_direct(&host, port) {
+        let _ = serve_paid_direct(
+            &mut client,
+            TcpStream::try_clone,
+            TcpStream::set_read_timeout,
+            TcpStream::set_write_timeout,
+            &host,
+            port,
+            http.as_deref(),
+        );
+        return;
+    }
+    let Ok(dup) = client.try_clone() else {
+        return;
+    };
+    if let Err(error) = crate::paid::serve(dup, &host, port, http.as_deref(), || true) {
+        log_paid_error(&error);
+        client.write_all(RESP_BAD_GATEWAY).ok();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4008,5 +4283,67 @@ mod tests {
             assert!(!is_gemini_auth_host(bad), "{bad} must not be auth host");
             assert!(!is_google_domain(bad), "{bad} must not be google domain");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_paid_tcp_authorizes_vscode_targets_and_blocks_others() {
+        use crate::paid::PaidApp;
+        let code = PathBuf::from("/usr/share/code/code");
+        let agy_gemini = PathBuf::from("/home/u/.gemini/bin/agy");
+        let agy_usr = PathBuf::from("/usr/bin/agy");
+        let codex_ext = PathBuf::from(
+            "/home/u/.vscode/extensions/openai.chatgpt-1.0.0-linux-x64/bin/linux-x86_64/codex",
+        );
+        let chrome = PathBuf::from("/opt/google/chrome/chrome");
+        let curl = PathBuf::from("/usr/bin/curl");
+
+        let ag_only = [PaidApp::AntigravityVscode];
+        assert_eq!(
+            authorize_linux_paid_chain(&[agy_gemini.clone(), code.clone()], &ag_only, "daily-cloudcode-pa.googleapis.com"),
+            Some(PaidApp::AntigravityVscode)
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[agy_usr.clone(), code.clone()], &ag_only, "daily-cloudcode-pa.googleapis.com"),
+            Some(PaidApp::AntigravityVscode)
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[agy_usr.clone()], &ag_only, "daily-cloudcode-pa.googleapis.com"),
+            None
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[chrome.clone()], &ag_only, "daily-cloudcode-pa.googleapis.com"),
+            None
+        );
+
+        let codex_only = [PaidApp::CodexVscode];
+        assert_eq!(
+            authorize_linux_paid_chain(&[codex_ext.clone(), code.clone()], &codex_only, "api.openai.com"),
+            Some(PaidApp::CodexVscode)
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[code.clone()], &codex_only, "api.openai.com"),
+            Some(PaidApp::CodexVscode)
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[code.clone()], &codex_only, "chatgpt.com"),
+            Some(PaidApp::CodexVscode)
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[code.clone()], &codex_only, "example.com"),
+            None
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[code.clone()], &codex_only, "daily-cloudcode-pa.googleapis.com"),
+            None
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[curl], &codex_only, "api.openai.com"),
+            None
+        );
+        assert_eq!(
+            authorize_linux_paid_chain(&[chrome], &codex_only, "chatgpt.com"),
+            None
+        );
     }
 }

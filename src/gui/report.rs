@@ -265,6 +265,31 @@ fn status_part(out: &mut String, s: &Status) {
             crate::proxy::paid_port()
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let active: Vec<&str> = s
+            .paid_apps
+            .iter()
+            .filter(|r| r.active)
+            .map(|r| r.app.id())
+            .collect();
+        let apps_text = if active.is_empty() {
+            "нет".to_string()
+        } else {
+            active.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "PAID активные приложения: {apps_text} (порт {}, direct_net={})",
+            crate::proxy::paid_port(),
+            s.paid_linux_direct_net
+        );
+        let _ = writeln!(
+            out,
+            "Расширение для браузеров: {:?}",
+            crate::browser_web::mode()
+        );
+    }
 }
 
 fn relay_part(out: &mut String, r: &Report) {

@@ -1015,21 +1015,30 @@ fn run_worker(
                             {
                                 ctx.log(Level::Warn, format!("{}: {warn}", app.label()));
                             } else {
-                                ctx.log(
-                                    Level::Ok,
-                                    format!("{}: PAID со следующего запуска.", app.label()),
-                                );
+                                let hint = if matches!(
+                                    app,
+                                    crate::paid::PaidApp::AntigravityVscode
+                                        | crate::paid::PaidApp::CodexVscode
+                                ) {
+                                    "PAID включён (перезагрузите окно VS Code)."
+                                } else {
+                                    "PAID со следующего запуска."
+                                };
+                                ctx.log(Level::Ok, format!("{}: {hint}", app.label()));
                             }
                         } else {
-                            let mode = if app.supports_free() {
-                                "FREE"
+                            let msg = if matches!(
+                                app,
+                                crate::paid::PaidApp::AntigravityVscode
+                                    | crate::paid::PaidApp::CodexVscode
+                            ) {
+                                "PAID отключён (перезагрузите окно VS Code)."
+                            } else if app.supports_free() {
+                                "FREE со следующего запуска."
                             } else {
-                                "PAID отключён"
+                                "PAID отключён со следующего запуска."
                             };
-                            ctx.log(
-                                Level::Ok,
-                                format!("{}: {mode} со следующего запуска.", app.label()),
-                            );
+                            ctx.log(Level::Ok, format!("{}: {msg}", app.label()));
                         }
                     }
                     Err(error) => {
@@ -1075,10 +1084,16 @@ fn run_worker(
                                 ) {
                                     ctx.log(Level::Warn, format!("{}: {warn}", s.app.label()));
                                 } else {
-                                    ctx.log(
-                                        Level::Ok,
-                                        format!("{}: PAID со следующего запуска.", s.app.label()),
-                                    );
+                                    let hint = if matches!(
+                                        s.app,
+                                        crate::paid::PaidApp::AntigravityVscode
+                                            | crate::paid::PaidApp::CodexVscode
+                                    ) {
+                                        "PAID включён (перезагрузите окно VS Code)."
+                                    } else {
+                                        "PAID со следующего запуска."
+                                    };
+                                    ctx.log(Level::Ok, format!("{}: {hint}", s.app.label()));
                                 }
                             }
                             Err(error) => ctx.log(
@@ -1087,21 +1102,33 @@ fn run_worker(
                             ),
                         }
                     }
+                    if crate::browser_web::should_enable_paid_in_bulk(&[]) {
+                        match crate::browser_web::enable_paid_verified() {
+                            Ok(()) => ctx.log(Level::Ok, "Браузеры: PAID включён."),
+                            Err(error) => ctx.log(Level::Warn, format!("Браузеры: {error}")),
+                        }
+                    }
                 } else {
+                    if let Err(error) = crate::browser_web::disable_paid() {
+                        ctx.log(Level::Warn, format!("Браузеры: {error}"));
+                    }
                     for s in statuses.iter().filter(|s| s.active) {
                         let install =
                             crate::paid_linux_entries::preferred_install_for(s.app, &installs);
                         match crate::paid_linux_entries::set(s.app, install.as_deref(), false) {
                             Ok(()) => {
-                                let mode = if s.app.supports_free() {
-                                    "FREE"
+                                let msg = if matches!(
+                                    s.app,
+                                    crate::paid::PaidApp::AntigravityVscode
+                                        | crate::paid::PaidApp::CodexVscode
+                                ) {
+                                    "PAID отключён (перезагрузите окно VS Code)."
+                                } else if s.app.supports_free() {
+                                    "FREE со следующего запуска."
                                 } else {
-                                    "PAID отключён"
+                                    "PAID отключён со следующего запуска."
                                 };
-                                ctx.log(
-                                    Level::Ok,
-                                    format!("{}: {mode} со следующего запуска.", s.app.label()),
-                                );
+                                ctx.log(Level::Ok, format!("{}: {msg}", s.app.label()));
                             }
                             Err(error) => ctx.log(
                                 Level::Err,
@@ -1221,6 +1248,10 @@ fn run_worker(
                 let mut errors = crate::deactivate::run(&ctx.settings.manual_paths);
                 #[cfg(windows)]
                 if let Err(error) = crate::windows_shell::startup(Some(false)) {
+                    errors.push(format!("Автозапуск AI Unlocker: {error}"));
+                }
+                #[cfg(target_os = "linux")]
+                if let Err(error) = background::autostart(Some(false)) {
                     errors.push(format!("Автозапуск AI Unlocker: {error}"));
                 }
                 if errors.is_empty() {
@@ -2356,6 +2387,11 @@ fn repair(ctx: &mut Ctx) {
         return;
     }
     ctx.log(Level::Ok, "Служба обхода переустановлена и запущена.");
+    #[cfg(target_os = "linux")]
+    {
+        crate::paid_linux_entries::repair_vscode_bootstraps(&mut |msg| ctx.log(Level::Info, msg));
+        crate::browser_web::refresh_registered_host();
+    }
     #[cfg(windows)]
     {
         let mut apps = crate::paid::active_apps();
@@ -3115,7 +3151,11 @@ fn stop_relay(ctx: &mut Ctx) {
 /// Whether something other than the DNS rules needs the relay running: the
 /// proxy listener and every route it serves live inside it.
 fn routes_want_relay(s: &Settings) -> bool {
-    s.local_proxy || routes_want_relay_without_proxy_var(s) || crate::paid::enabled()
+    #[cfg(target_os = "linux")]
+    let linux_paid = crate::paid_linux_entries::any_persistent_paid();
+    #[cfg(not(target_os = "linux"))]
+    let linux_paid = false;
+    s.local_proxy || routes_want_relay_without_proxy_var(s) || crate::paid::enabled() || linux_paid
 }
 
 /// A route that was switched on by itself has to have something to ride on.
@@ -3154,9 +3194,14 @@ fn ensure_route_carrier(ctx: &mut Ctx) {
 /// The counterpart: a route went off, and if nothing else wants the service it
 /// goes too. Not while DNS is on - then it is the DNS layer's.
 fn release_route_carrier(ctx: &mut Ctx) {
+    #[cfg(target_os = "linux")]
+    let linux_paid = crate::paid_linux_entries::any_persistent_paid();
+    #[cfg(not(target_os = "linux"))]
+    let linux_paid = false;
     if ctx.settings.dns
         || routes_want_relay_without_proxy_var(&ctx.settings)
         || crate::paid::enabled()
+        || linux_paid
     {
         return;
     }

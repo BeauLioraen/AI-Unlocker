@@ -84,7 +84,9 @@ pub(super) struct ViewState {
     linux_paid_waiting: Option<(bool, Option<(Level, String)>)>,
     #[cfg(target_os = "linux")]
     linux_paid_notice: Option<(Level, String)>,
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    pub(super) autostart: super::linux_controls::Startup,
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) web: super::web_extension::Panel,
     relay_path_copied: Option<Instant>,
     log_copied: Option<(Instant, bool)>,
@@ -180,7 +182,7 @@ impl ViewState {
 }
 
 pub fn view(app: &mut App, ui: &mut egui::Ui) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     app.main_view.web.poll();
     if app.main_view.page != Page::Overview {
         app.paid_activation.dismiss_device_popup();
@@ -757,7 +759,7 @@ fn license_header(ui: &mut egui::Ui, label: &str, active: bool) {
 
 fn license(app: &mut App, ui: &mut egui::Ui) {
     let paid = crate::paid::enabled();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let paid = paid || app.main_view.web.selected() == crate::browser_web::Mode::Paid;
     #[cfg(target_os = "linux")]
     let paid = paid
@@ -919,9 +921,9 @@ fn free_license_block(
 ) {
     let colors = theme::palette(ui);
     let desktop_free = saved && matches!(state, Some(State::On));
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let web_free = saved && app.main_view.web.selected() == crate::browser_web::Mode::Free;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let web_free = false;
     let free_active = desktop_free || web_free;
     let free_rejected = saved && matches!(state, Some(State::Partial(_)));
@@ -938,7 +940,13 @@ fn free_license_block(
         #[cfg(windows)]
         let paid_in_use = crate::paid::antigravity_enabled()
             && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let paid_in_use = app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.paid_apps.iter().any(|r| r.active && r.app.is_antigravity()))
+            && !(app.paid_activation.checked_once() && !app.paid_activation.eligible());
+        #[cfg(not(any(windows, target_os = "linux")))]
         let paid_in_use = false;
         let (status, color) = if web_free && !desktop_free {
             ("В браузерах выбран FREE", colors.ok)
@@ -962,7 +970,7 @@ fn free_license_block(
                     "Включить FREE"
                 };
                 if ui.add_enabled(enabled, egui::Button::new(action)).clicked() {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if web_free {
                         if let Err(error) = crate::browser_web::set_mode(crate::browser_web::Mode::Off) {
                             app.main_view.proxy_saved = Some((Cap::GroupProxy, Err(error)));
@@ -1114,9 +1122,14 @@ fn paid_license_block(
     {
         app.main_view
             .poll_linux_paid_notice(app.is_busy(), app.log.last());
+        let apps_paid = app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.paid_apps.iter().any(|row| row.active));
+        let web_paid = app.main_view.web.selected() == crate::browser_web::Mode::Paid;
         let idle = !app.is_busy() && !app.paid_activation.busy();
         ui.horizontal_wrapped(|ui| {
-            if paid {
+            if apps_paid {
                 if ui
                     .add_enabled(idle, egui::Button::new("Отключить PAID"))
                     .clicked()
@@ -1130,16 +1143,41 @@ fn paid_license_block(
                     .add_enabled(
                         idle,
                         egui::Button::new(
-                            egui::RichText::new("Включить PAID").color(egui::Color32::WHITE),
+                            egui::RichText::new(if web_paid {
+                                "Включить PAID для приложений"
+                            } else {
+                                "Включить PAID"
+                            })
+                            .color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(28, 106, 63)),
                     )
                     .clicked()
             {
-                let _ = found_paid;
-                app.main_view
-                    .begin_linux_paid_action(app.log.last().cloned());
-                app.worker.send(Cmd::SetAllLinuxPaidRoutes(true));
+                let enable_web = crate::browser_web::should_enable_paid_in_bulk(&[]);
+                if found_paid.is_empty() && !enable_web {
+                    app.main_view.linux_paid_notice = Some((
+                        Level::Warn,
+                        "Приложения для общей активации не найдены. Расширение для браузеров доступно на вкладке «Интеграция».".into(),
+                    ));
+                } else {
+                    app.main_view
+                        .begin_linux_paid_action(app.log.last().cloned());
+                    app.worker.send(Cmd::SetAllLinuxPaidRoutes(true));
+                }
+            }
+            if !apps_paid
+                && web_paid
+                && ui
+                    .add_enabled(idle, egui::Button::new("Отключить PAID в браузерах"))
+                    .clicked()
+            {
+                if let Err(err) = crate::browser_web::disable_paid() {
+                    app.main_view.linux_paid_notice = Some((Level::Err, err));
+                } else {
+                    app.main_view.linux_paid_notice = None;
+                }
+                app.main_view.web.invalidate();
             }
             app.paid_activation.view_storefront(ui);
         });
@@ -1196,9 +1234,9 @@ fn paid_status_line(
             ))
         }
     } else if app.paid_activation.eligible() {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let status = "Лицензия PAID выдана, не включена";
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let status = "Лицензия PAID подключена";
         let msg = if let Some(until) = app.paid_activation.expires_at() {
             format!(
@@ -1496,7 +1534,7 @@ fn status_card(app: &mut App, ui: &mut egui::Ui) {
         Some(Action::FixPaidRestart) => app.worker.send(Cmd::FixPaidRestart),
         Some(Action::SwitchDesktopFromWsl) => app.worker.send(Cmd::SwitchDesktopFromWsl),
         Some(Action::FixWebExtension) => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 app.main_view.web.repair(ui.ctx());
             }
@@ -1686,7 +1724,15 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             !active.is_empty() && crate::paid_windows::kill_switch_status(&active),
         )
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let linux_apps_active = paid_apps.iter().any(|r| r.active);
+    #[cfg(target_os = "linux")]
+    let (paid_active, paid_protected) = {
+        let active =
+            linux_apps_active || app.main_view.web.selected() == crate::browser_web::Mode::Paid;
+        (active, active)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let (paid_active, paid_protected) = (false, false);
     let paid_eligible = app.paid_activation.eligible();
     #[cfg(windows)]
@@ -1722,10 +1768,15 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
                     colors.ok,
                     "Для выбранных приложений настроена защита PAID.",
                 );
+                #[cfg(target_os = "linux")]
+                if linux_apps_active {
+                    widgets::hint(
+                        ui,
+                        "Для desktop/CLI-приложений маршрут применяется при следующем запуске (для VS Code перезагрузите окно).",
+                    );
+                }
             } else if paid_active {
                 ui.colored_label(colors.muted, "Защита PAID ещё не подтверждена. Подробности в журнале.");
-            } else if cfg!(target_os = "linux") && paid_eligible {
-                widgets::hint(ui, "Маршрут применяется при следующем запуске приложения.");
             } else if paid_eligible {
                 ui.colored_label(
                     colors.ok,
@@ -1734,7 +1785,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 widgets::hint(
                     ui,
-                    if cfg!(windows) {
+                    if cfg!(any(windows, target_os = "linux")) {
                         "FREE доступен для Antigravity, Gemini и Google AI Studio. Подключить PAID можно на вкладке «Обзор»."
                     } else {
                         "FREE доступен для Antigravity и Gemini. Подключить PAID можно на вкладке «Обзор»."
@@ -1827,7 +1878,7 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
         &mut toggle_app,
     );
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -1837,9 +1888,13 @@ fn integration(app: &mut App, ui: &mut egui::Ui) {
             widgets::badge(ui, "PAID", colors.soft, colors.accent_text);
         });
         ui.separator();
-        if app.main_view.web.show(ui, &paid_apps, idle) {
+        let legacy_clicked = app.main_view.web.show(ui, &paid_apps, idle);
+        #[cfg(windows)]
+        if legacy_clicked {
             app.paid_activation.request_apps(without_legacy_browsers(&crate::paid::active_apps()), ui.ctx());
         }
+        #[cfg(not(windows))]
+        let _ = legacy_clicked;
     }
     #[cfg(windows)]
     if let Some((toggled, turn_on)) = toggle_app {
@@ -2007,8 +2062,6 @@ fn integration_row(
                 if route_switch(ui, status.app, &mut paid_on, can_toggle, tip).changed() {
                     *toggle_app = Some((status.app, paid_on));
                 }
-            } else if cfg!(target_os = "linux") && row.label == "Antigravity для VS Code" {
-                ui.label(egui::RichText::new("FREE").size(11.5).color(colors.muted));
             }
             let edit = ui.add_enabled(
                 enabled,
@@ -2262,8 +2315,14 @@ fn paid_group_section(
                         }
                     } else if cfg!(windows) && item.app == crate::paid::PaidApp::CodexCli {
                         "Включить PAID для Codex CLI в новых сеансах PowerShell"
-                    } else if cfg!(windows) && item.app == crate::paid::PaidApp::CodexVscode {
+                    } else if cfg!(any(windows, target_os = "linux"))
+                        && item.app == crate::paid::PaidApp::CodexVscode
+                    {
                         "Включить PAID для расширения Codex в VS Code (после включения перезагрузите окно VS Code)"
+                    } else if cfg!(target_os = "linux")
+                        && item.app == crate::paid::PaidApp::AntigravityVscode
+                    {
+                        "Включить PAID для расширения Antigravity в VS Code (после включения перезагрузите окно VS Code)"
                     } else {
                         "Включить PAID для этого приложения"
                     };
@@ -2281,7 +2340,7 @@ fn paid_group_section(
             #[cfg(target_os = "linux")]
             if item.app == crate::paid::PaidApp::GeminiDesktop {
                 widgets::hint(ui, "Ярлык «Gemini (AI Unlocker)» открывает отдельное окно Chrome со своим профилем. Для изоляции PAID нужны Wayland и bubblewrap.");
-                if item.found && item.path_hint.is_some() {
+                if item.found && item.path_hint.is_some() && crate::gemini_linux::tab::installed() {
                     gemini_tab_options(state, ui, idle);
                 }
             }
@@ -2706,6 +2765,13 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     {
         section_title(ui, "Автозапуск");
         app.startup.view(ui);
+        ui.add_space(4.0);
+        ui.separator();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        section_title(ui, "Автозапуск");
+        app.main_view.autostart.view(ui);
         ui.add_space(4.0);
         ui.separator();
     }
@@ -3298,6 +3364,10 @@ fn progress_message(app: &App) -> Option<&str> {
     if app.startup.applying() {
         return Some("Применяем настройку автозапуска…");
     }
+    #[cfg(target_os = "linux")]
+    if app.main_view.autostart.applying() {
+        return Some("Применяем настройку автозапуска…");
+    }
     if let Some(message) = app.app_update.progress() {
         return Some(message);
     }
@@ -3357,7 +3427,7 @@ fn deactivation_dialog(app: &mut App, ctx: &egui::Context) {
         ui.set_max_width(420.0);
         section_title(ui, "Полная деактивация");
         ui.label("Antigravity будет закрыт. Патчи будут сняты, обход выключен, фоновые службы и данные анлокера удалены.");
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if crate::browser_web::root().is_dir() {
             ui.label("Расширение AI Unlocker останется в браузере с выключенным маршрутом.");
         }
@@ -4028,6 +4098,8 @@ mod panel_tests {
             app_update: super::super::update_controls::Update::default(),
             #[cfg(windows)]
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot.clone()),
@@ -4143,6 +4215,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot),
@@ -4281,6 +4355,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot),
@@ -4535,6 +4611,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot),
@@ -4814,6 +4892,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot),
@@ -4930,6 +5010,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: None,
@@ -5060,6 +5142,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: None,
@@ -5323,6 +5407,8 @@ mod panel_tests {
             last_update_error: None,
             app_update: super::super::update_controls::Update::default(),
             startup: super::super::windows_controls::Startup::with_enabled(false),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: Some(status_snapshot),
@@ -5451,6 +5537,8 @@ mod panel_tests {
             app_update: super::super::update_controls::Update::default(),
             #[cfg(windows)]
             startup: super::super::windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray: super::super::tray::Tray::inert(),
             worker,
             events: std::sync::mpsc::channel().1,
             status: None,

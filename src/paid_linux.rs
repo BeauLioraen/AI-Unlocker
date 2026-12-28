@@ -4,23 +4,26 @@ use crate::paid::{require_paid, PaidApp};
 use crate::patch_binary::{self, RepatchOutcome};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 pub(crate) const LAUNCH_FLAG: &str = "--paid-launch";
-pub(crate) const APPS: [PaidApp; 6] = [
+pub(crate) const APPS: [PaidApp; 7] = [
     PaidApp::AntigravityDesktop,
     PaidApp::AntigravityIde,
     PaidApp::AntigravityCli,
     PaidApp::GeminiDesktop,
     PaidApp::ClaudeCode,
+    PaidApp::ClaudeDesktop,
     PaidApp::CodexCli,
 ];
 
@@ -73,6 +76,94 @@ fn open_lock_file(app: PaidApp) -> Result<fs::File, String> {
     Ok(file)
 }
 
+fn is_electron_desktop(app: PaidApp) -> bool {
+    matches!(
+        app,
+        PaidApp::AntigravityDesktop | PaidApp::AntigravityIde | PaidApp::ClaudeDesktop
+    )
+}
+
+fn electron_config_dirs(app: PaidApp) -> &'static [&'static str] {
+    match app {
+        PaidApp::ClaudeDesktop => &["Claude"],
+        PaidApp::AntigravityDesktop => &["Antigravity"],
+        PaidApp::AntigravityIde => &["Antigravity IDE", "Antigravity"],
+        _ => &[],
+    }
+}
+
+fn forward_electron_singleton_to_socket(sock_path: &Path, args: &[OsString]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let argv0 = std::env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("electron"));
+    let argc = 1usize.saturating_add(args.len()).to_string();
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(b"START\0");
+    payload.extend_from_slice(cwd.as_os_str().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(argc.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(argv0.as_bytes());
+    for arg in args {
+        payload.push(0);
+        payload.extend_from_slice(arg.as_bytes());
+    }
+    if stream.write_all(&payload).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut reply = [0u8; 64];
+    let Ok(n) = stream.read(&mut reply) else {
+        return false;
+    };
+    reply[..n].starts_with(b"ACK")
+}
+
+fn try_forward_electron_second_instance(app: PaidApp, args: &[OsString]) -> bool {
+    if !is_electron_desktop(app) {
+        return false;
+    }
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let Some(config_root) = config_root else {
+        return false;
+    };
+    let app_tmp = crate::paid_linux_sandbox::app_tmp_dir(app).ok();
+    for dir_name in electron_config_dirs(app) {
+        let symlink = config_root.join(dir_name).join("SingletonSocket");
+        let Ok(target) = fs::read_link(&symlink) else {
+            continue;
+        };
+        if let (Ok(rel), Some(tmp_root)) = (target.strip_prefix("/tmp"), app_tmp.as_ref()) {
+            let safe = rel
+                .components()
+                .all(|c| !matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)));
+            if safe && forward_electron_singleton_to_socket(&tmp_root.join(rel), args) {
+                return true;
+            }
+        }
+        if forward_electron_singleton_to_socket(&target, args) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn lock_launch(app: PaidApp) -> Result<fs::File, String> {
     let file = open_lock_file(app)?;
     match file.try_lock() {
@@ -122,9 +213,30 @@ fn has_no_server_flag(args: &[OsString]) -> bool {
         .any(|arg| arg == "--no-server")
 }
 
+pub(crate) fn find_claude_desktop() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("/opt/Claude/claude-desktop"),
+        PathBuf::from("/opt/claude-desktop/claude-desktop"),
+        PathBuf::from("/usr/lib/claude-desktop/claude-desktop"),
+        PathBuf::from("/usr/bin/claude-desktop"),
+        PathBuf::from("/usr/local/bin/claude-desktop"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local/bin/claude-desktop"));
+        candidates.push(home.join(".local/share/claude-desktop/claude-desktop"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 pub(crate) fn executable(app: PaidApp, install: Option<&Path>) -> Option<PathBuf> {
     if app == PaidApp::GeminiDesktop {
         return crate::gemini_linux::chrome();
+    }
+    if app == PaidApp::ClaudeDesktop {
+        return install
+            .map(|dir| dir.join("claude-desktop"))
+            .filter(|p| p.is_file())
+            .or_else(find_claude_desktop);
     }
     if crate::paid_linux_entries::is_agent_cli(app) {
         let spec = crate::paid_linux_entries::cli_spec(app)?;
@@ -244,13 +356,40 @@ fn launch(app: PaidApp, args: Vec<OsString>) -> Result<i32, String> {
             crate::paid_linux_sandbox::launch(app, &executable, args)
         };
     }
-    let _launch_lock = lock_launch(app)?;
+    let _launch_lock = match lock_launch(app) {
+        Ok(lock) => lock,
+        Err(err) => {
+            if is_electron_desktop(app) && try_forward_electron_second_instance(app, &args) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+    };
     require_paid()?;
     if app == PaidApp::GeminiDesktop {
         if !args.is_empty() {
             return Err("Gemini запускается без дополнительных аргументов.".into());
         }
         return crate::gemini_linux::launch_paid();
+    }
+    if app == PaidApp::ClaudeDesktop {
+        let executable = executable(app, None)
+            .ok_or_else(|| format!("{}: исполняемый файл не найден", app.label()))?;
+        if already_running(&executable, &[]).map_err(|error| error.to_string())? {
+            return Err(format!(
+                "{}: полностью закройте приложение и его фоновые процессы перед запуском через PAID.",
+                app.label()
+            ));
+        }
+        let mut args = args;
+        if existing_shortcut_no_sandbox(app) && !args.iter().any(|arg| arg == "--no-sandbox") {
+            args.insert(0, "--no-sandbox".into());
+        }
+        return if crate::settings::paid_linux_direct_net() {
+            launch_direct(app, &executable, &[], args)
+        } else {
+            crate::paid_linux_sandbox::launch(app, &executable, args)
+        };
     }
     let rows = crate::ops::collect_install_rows_fast();
     let install = rows
@@ -328,7 +467,7 @@ fn command_direct(app: PaidApp, executable: &Path, proxy: &str, args: Vec<OsStri
     if let Some(spec) = crate::paid_linux_entries::cli_spec(app) {
         command.arg0(executable.with_file_name(spec.name));
     }
-    if crate::paid_linux_entries::is_agent_cli(app) {
+    if crate::paid_linux_entries::is_agent_cli(app) || app == PaidApp::ClaudeDesktop {
         command.env_remove(crate::endpoint::PROXY_ENV_VAR);
         for name in [
             "http_proxy",
@@ -364,7 +503,10 @@ fn command_direct(app: PaidApp, executable: &Path, proxy: &str, args: Vec<OsStri
             command.env_remove(name);
         }
     }
-    if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
+    if matches!(
+        app,
+        PaidApp::AntigravityDesktop | PaidApp::AntigravityIde | PaidApp::ClaudeDesktop
+    ) {
         command
             .arg(format!("--proxy-server={proxy}"))
             .arg("--disable-quic");
@@ -409,7 +551,7 @@ fn launch_direct_inner(
             }
         }
     }
-    let proxy_env_entry = if crate::paid_linux_entries::is_agent_cli(app) {
+    let proxy_env_entry = if crate::paid_linux_entries::is_agent_cli(app) || app == PaidApp::ClaudeDesktop {
         format!("HTTPS_PROXY={proxy_url}")
     } else {
         format!("{}={proxy_url}", crate::endpoint::PROXY_ENV_VAR)
@@ -496,14 +638,14 @@ fn parse_proc_net_tcp_inode(content: &str, local_port: u16, remote_port: u16) ->
     None
 }
 
-fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+pub(crate) fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
     let close = stat.rfind(')')?;
     let mut fields = stat.get(close + 1..)?.split_whitespace();
     let _state = fields.next()?;
     fields.next()?.parse().ok()
 }
 
-fn find_loopback_peer_pid(local_port: u16, remote_port: u16, uid: u32) -> Option<u32> {
+pub(crate) fn find_loopback_peer_pid(local_port: u16, remote_port: u16, uid: u32) -> Option<u32> {
     let tcp = fs::read_to_string("/proc/net/tcp").ok()?;
     let inode = parse_proc_net_tcp_inode(&tcp, local_port, remote_port)?;
     let target = format!("socket:[{inode}]");
@@ -535,7 +677,7 @@ fn find_loopback_peer_pid(local_port: u16, remote_port: u16, uid: u32) -> Option
     None
 }
 
-fn is_descendant_of(pid: u32, root_pid: u32) -> bool {
+pub(crate) fn is_descendant_of(pid: u32, root_pid: u32) -> bool {
     let mut cur = pid;
     for _ in 0..MAX_ANCESTOR_HOPS {
         if cur == root_pid {
@@ -592,7 +734,11 @@ pub(crate) fn command_in_sandbox(
     args: impl Iterator<Item = OsString>,
 ) -> io::Result<Command> {
     if app == PaidApp::GeminiDesktop {
-        return crate::gemini_linux::command(&executable, proxy);
+        let mut command = crate::gemini_linux::command(&executable, proxy)?;
+        // Chrome Stable ships a root-owned SUID chrome-sandbox helper
+        // that cannot work inside bwrap --unshare-user --cap-drop ALL.
+        command.arg("--no-sandbox");
+        return Ok(command);
     }
     let mut command = Command::new(&executable);
     if let Some(spec) = crate::paid_linux_entries::cli_spec(app) {
@@ -623,11 +769,15 @@ pub(crate) fn command_in_sandbox(
         PaidApp::AntigravityDesktop
             | PaidApp::AntigravityIde
             | PaidApp::ClaudeCode
+            | PaidApp::ClaudeDesktop
             | PaidApp::CodexCli
     ) {
         command.env("NODE_USE_ENV_PROXY", "1");
     }
-    if matches!(app, PaidApp::AntigravityDesktop | PaidApp::AntigravityIde) {
+    if matches!(
+        app,
+        PaidApp::AntigravityDesktop | PaidApp::AntigravityIde | PaidApp::ClaudeDesktop
+    ) {
         command
             .arg(format!("--proxy-server={proxy}"))
             .arg("--disable-quic");
@@ -636,6 +786,11 @@ pub(crate) fn command_in_sandbox(
         command.arg("--ozone-platform=wayland");
     }
     let args: Vec<OsString> = args.collect();
+    // Official claude-desktop ships a root-owned SUID chrome-sandbox helper
+    // that cannot work inside bwrap --unshare-user --cap-drop ALL.
+    if app == PaidApp::ClaudeDesktop && !args.iter().any(|arg| arg == "--no-sandbox") {
+        command.arg("--no-sandbox");
+    }
     if app == PaidApp::AntigravityCli && !has_no_server_flag(&args) {
         command.arg("--no-server");
     }
@@ -669,10 +824,11 @@ pub(crate) fn run() -> i32 {
     let gui = args.next_if(|arg| arg == "--gui").is_some();
     let requested = args.next().and_then(|id| PaidApp::from_id(id.to_str()?));
     let Some(app) = requested.filter(|app| APPS.contains(app)) else {
-        let error = if requested == Some(PaidApp::AntigravityVscode) {
-            "Antigravity для VS Code пока не поддерживает запуск через PAID на Linux."
-        } else {
-            "Укажите поддерживаемое приложение для запуска через PAID."
+        let error = match requested {
+            Some(PaidApp::AntigravityVscode | PaidApp::CodexVscode) => {
+                "Расширения VS Code работают через встроенный прокси PAID после включения на вкладке «Интеграция»."
+            }
+            _ => "Укажите поддерживаемое приложение для запуска через PAID.",
         };
         eprintln!("{error}");
         if gui {
@@ -930,5 +1086,51 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forward_electron_singleton_sends_start_and_accepts_ack() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!(
+            "ag_paid_singleton_{}",
+            crate::paid::next_conn_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("SingletonSocket");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).unwrap();
+            conn.write_all(b"ACK").unwrap();
+            buf
+        });
+        let args = vec![OsString::from("claude://magic-link?client=desktop_app")];
+        assert!(forward_electron_singleton_to_socket(&sock, &args));
+        let received = server.join().unwrap();
+        let parts: Vec<&[u8]> = received.split(|b| *b == 0).collect();
+        assert_eq!(parts.first().copied(), Some(&b"START"[..]));
+        assert_eq!(parts.get(2).copied(), Some(&b"2"[..]));
+        assert_eq!(
+            parts.get(4).copied(),
+            Some(&b"claude://magic-link?client=desktop_app"[..])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_command_in_sandbox_adds_no_sandbox() {
+        let cmd = command_in_sandbox(
+            PaidApp::GeminiDesktop,
+            OsString::from("/opt/google/chrome/chrome"),
+            "http://127.0.0.1:12345",
+            std::iter::empty(),
+        )
+        .unwrap();
+        assert!(
+            cmd.get_args().any(|arg| arg == "--no-sandbox"),
+            "expected --no-sandbox in Gemini sandbox command args"
+        );
     }
 }

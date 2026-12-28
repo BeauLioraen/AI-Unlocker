@@ -220,7 +220,10 @@ impl PaidActivation {
         #[cfg(windows)]
         let active =
             crate::paid::enabled() || crate::browser_web::mode() == crate::browser_web::Mode::Paid;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let active = crate::browser_web::mode() == crate::browser_web::Mode::Paid
+            || crate::paid_linux_entries::any_active_quick();
+        #[cfg(not(any(windows, target_os = "linux")))]
         let active = crate::paid::enabled();
         self.license.expires_at.is_none()
             && (!self.checked_once || self.license.eligible)

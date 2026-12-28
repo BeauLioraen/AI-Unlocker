@@ -1223,10 +1223,10 @@ pub(crate) fn tls_pump_report_with_idle(
                     let _ = drain_tls_reader(&mut conn, &mut pending, &mut closed);
                     if !client_eof {
                         why = PumpEnd::Upstream;
+                        io_err.get_or_insert_with(|| format!("upstream_read:{}", e.kind() as u32));
                     }
                     client_eof = true;
                     upstream_eof = true;
-                    io_err.get_or_insert_with(|| format!("upstream_read:{}", e.kind() as u32));
                 }
             }
         }
@@ -1380,14 +1380,15 @@ pub(crate) fn tls_pump_report_with_idle(
                 }
                 Err(e) if crate::proxy::would_block(&e) => break,
                 Err(e) => {
+                    let undelivered = !pending_up.is_empty();
                     pending_up.clear();
                     client_fin_pending = false;
-                    if !client_eof {
+                    if !client_eof || undelivered {
                         why = PumpEnd::Upstream;
+                        io_err.get_or_insert_with(|| format!("upstream_tls_write:{}", e.kind() as u32));
                     }
                     client_eof = true;
                     upstream_eof = true;
-                    io_err.get_or_insert_with(|| format!("upstream_tls_write:{}", e.kind() as u32));
                     break;
                 }
             }
@@ -1480,7 +1481,7 @@ pub(crate) fn tunnel_wsl_gemini(client: TcpStream, host: &str) -> Result<(), Tcp
 
 /// The extension has its own explicit switch. Never include a browser
 /// destination in the relay log or forward an unrelated site via FREE.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn tunnel_browser(
     client: TcpStream, host: &str, enabled: impl Fn() -> bool,
 ) -> Result<(), TcpStream> {
@@ -2497,5 +2498,59 @@ mod tests {
         );
         assert_eq!(outcome.why, PumpEnd::Upstream);
         assert!(outcome.io_err.is_some());
+    }
+
+    #[test]
+    fn tls_pump_ignores_upstream_reset_after_client_eof() {
+        struct EofClient {
+            up_peer: Option<TcpStream>,
+        }
+        impl Read for EofClient {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                // Drop the peer only once client EOF is actually being read;
+                // the unread ClientHello in its receive buffer triggers RST.
+                drop(self.up_peer.take());
+                Ok(0)
+            }
+        }
+        impl Write for EofClient {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl TunnelClient for EofClient {
+            fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self, _how: std::net::Shutdown) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let up_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_sock = TcpStream::connect(up_addr).unwrap();
+        let (up_peer, _) = up_listener.accept().unwrap();
+
+        let tls = ClientConnection::new(
+            agu2_config(),
+            ServerName::try_from("example.com".to_string()).unwrap(),
+        )
+        .unwrap();
+        let outcome = tls_pump_report_with_idle(
+            EofClient {
+                up_peer: Some(up_peer),
+            },
+            tls,
+            up_sock,
+            Vec::new(),
+            Duration::from_secs(2),
+            || true,
+        );
+        assert_eq!(outcome.why, PumpEnd::Client);
+        assert!(outcome.io_err.is_none(), "unexpected io_err: {:?}", outcome.io_err);
     }
 }

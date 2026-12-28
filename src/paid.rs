@@ -1074,7 +1074,8 @@ impl PaidApp {
 
     pub fn paid_implemented(self) -> bool {
         match self {
-            Self::AntigravityCliWsl | Self::CodexVscode | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
+            Self::AntigravityCliWsl | Self::Chrome | Self::Firefox | Self::Edge => cfg!(windows),
+            Self::CodexVscode => cfg!(any(windows, target_os = "linux")),
             Self::AntigravityDesktop
             | Self::AntigravityIde
             | Self::AntigravityCli
@@ -3999,7 +4000,7 @@ fn tunnel_request(
 
 /// Browser destinations belong only in the gateway request. Keep them out of
 /// the on-disk diagnostics, model-route state and error strings.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn serve_browser(
     client: impl crate::group::TunnelClient,
     host: &str,
@@ -4187,7 +4188,7 @@ fn is_logged_paid_ai_host(host: &str) -> bool {
     .any(|h| host.eq_ignore_ascii_case(h))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn serve_with_reply_impl(
     client: impl crate::group::TunnelClient,
     host: &str,
@@ -4314,7 +4315,11 @@ fn serve_with_reply_with_setup(
             outcome.to_upstream
         ));
     }
-    let dropped_mid_stream = outcome.io_err.is_some()
+    let upstream_io_err = outcome
+        .io_err
+        .as_deref()
+        .is_some_and(|e| !e.starts_with("client_"));
+    let dropped_mid_stream = upstream_io_err
         || (is_gate
             && (outcome.why == crate::group::PumpEnd::NoAnswer
                 || (outcome.to_upstream > 0
@@ -4339,7 +4344,7 @@ fn serve_with_reply_with_setup(
             stage: "tunnel".into(),
             status: 200,
             reason: why_code.into(),
-            summary: "Соединение через сервер PAID оборвалось после CONNECT".into(),
+            summary: "Соединение в режиме PAID оборвалось после подключения".into(),
         };
         on_error(&line, failure, is_gate);
     }
@@ -4898,6 +4903,10 @@ mod tests {
         assert!(PaidApp::ChatGptDesktop.paid_implemented());
         assert!(!PaidApp::ChatGptDesktop.supports_free());
         assert!(PaidApp::CodexCli.paid_implemented());
+        assert_eq!(
+            PaidApp::CodexVscode.paid_implemented(),
+            cfg!(any(windows, target_os = "linux"))
+        );
         for app in [PaidApp::Chrome, PaidApp::Firefox, PaidApp::Edge] {
             assert!(app.is_browser());
             assert_eq!(app.paid_implemented(), cfg!(windows));

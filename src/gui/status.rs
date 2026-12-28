@@ -260,7 +260,15 @@ impl Facts {
                     bypassed: e.bypassed,
                 })
         });
+        #[cfg(windows)]
         let paid_antigravity = crate::paid::antigravity_enabled();
+        #[cfg(target_os = "linux")]
+        let paid_antigravity = s
+            .paid_apps
+            .iter()
+            .any(|r| r.active && r.app.is_antigravity());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let paid_antigravity = false;
         let paid_error = relay.and_then(|r| r.last_paid_error.as_ref()).and_then(|err| {
             let now = crate::gate::now_unix();
             let err_ago = Duration::from_secs(now.saturating_sub(err.at));
@@ -556,6 +564,60 @@ fn is_cli_paid_label(name: &str) -> bool {
 
 fn can_auto_restart_paid_label(name: &str) -> bool {
     matches!(name, "Antigravity 2.0" | "Antigravity IDE")
+}
+
+fn paid_error_headline(err: &crate::gate::PaidFailure, err_ago: Duration) -> Headline {
+    let (title, detail) = if err.stage == "tunnel" {
+        (
+            "Соединение в режиме PAID прервалось",
+            format!(
+                "{} ({}, ID {}) — {}. Причиной может быть сеть, VPN или разрыв со стороны сервиса. Отправьте запрос ещё раз; подробности — во вкладке «Журнал».",
+                err.summary,
+                err.host,
+                err.conn_id,
+                ago_text(err_ago)
+            ),
+        )
+    } else if err.stage == "connect" && err.status == 0 {
+        (
+            "Нет связи с маршрутом PAID",
+            format!(
+                "{} ({}, ID {}) — {}. Проверьте интернет, сторонний VPN или файрвол. Подробности — во вкладке «Журнал».",
+                err.summary,
+                err.host,
+                err.conn_id,
+                ago_text(err_ago)
+            ),
+        )
+    } else if err.status == 403 {
+        (
+            "Доступ в режиме PAID ограничен",
+            format!(
+                "{} ({}, ID {}) — {}. Подробности — во вкладке «Журнал».",
+                err.summary,
+                err.host,
+                err.conn_id,
+                ago_text(err_ago)
+            ),
+        )
+    } else {
+        (
+            "Сбой сервера PAID",
+            format!(
+                "{} ({}, ID {}) — {}. Подробности — во вкладке «Журнал».",
+                err.summary,
+                err.host,
+                err.conn_id,
+                ago_text(err_ago)
+            ),
+        )
+    };
+    Headline {
+        tone: Tone::Action,
+        title: title.into(),
+        detail,
+        action: None,
+    }
 }
 
 pub fn headline(f: &Facts) -> Headline {
@@ -933,18 +995,7 @@ pub fn headline(f: &Facts) -> Headline {
         .as_ref()
         .filter(|(ago, _)| unanswered(*ago) && f.refusal.is_none_or(|(r, _)| r > *ago))
     {
-        return Headline {
-            tone: Tone::Action,
-            title: "Сбой сервера PAID".into(),
-            detail: format!(
-                "{} ({}, ID {}) — {}. Подробности — во вкладке «Журнал».",
-                err.summary,
-                err.host,
-                err.conn_id,
-                ago_text(*err_ago)
-            ),
-            action: None,
-        };
+        return paid_error_headline(err, *err_ago);
     }
 
     // A refusal newer than the newest answer is the live problem.
@@ -1792,6 +1843,69 @@ mod tests {
         assert_eq!(headline(&recovered).tone, Tone::Ok);
     }
 
+    #[test]
+    fn paid_error_headline_avoids_blaming_server_for_tunnel_connect_and_403() {
+        let tunnel_err = crate::gate::PaidFailure {
+            at: crate::gate::now_unix().saturating_sub(20),
+            conn_id: "0a75c0055ee9".into(),
+            host: "daily-cloudcode-pa.googleapis.com:443".into(),
+            stage: "tunnel".into(),
+            status: 200,
+            reason: "client_eof".into(),
+            summary: "Соединение в режиме PAID оборвалось после подключения".into(),
+        };
+        let h_tunnel = headline(&Facts {
+            paid_error: Some((secs(20), tunnel_err)),
+            answer: Some(secs(600)),
+            ..working()
+        });
+        assert_eq!(h_tunnel.tone, Tone::Action);
+        assert_eq!(h_tunnel.title, "Соединение в режиме PAID прервалось");
+        assert_ne!(h_tunnel.title, "Сбой сервера PAID");
+        assert!(h_tunnel.detail.contains("0a75c0055ee9"), "{}", h_tunnel.detail);
+        assert!(
+            h_tunnel.detail.contains("сеть, VPN или разрыв со стороны сервиса"),
+            "{}",
+            h_tunnel.detail
+        );
+
+        let connect_err = crate::gate::PaidFailure {
+            at: crate::gate::now_unix().saturating_sub(25),
+            conn_id: "conn-net-01".into(),
+            host: "daily-cloudcode-pa.googleapis.com:443".into(),
+            stage: "connect".into(),
+            status: 0,
+            reason: "gateway_unreachable".into(),
+            summary: "Нет связи с сервером PAID".into(),
+        };
+        let h_connect = headline(&Facts {
+            paid_error: Some((secs(25), connect_err)),
+            answer: Some(secs(600)),
+            ..working()
+        });
+        assert_eq!(h_connect.tone, Tone::Action);
+        assert_eq!(h_connect.title, "Нет связи с маршрутом PAID");
+        assert!(h_connect.detail.contains("conn-net-01"), "{}", h_connect.detail);
+
+        let err_403 = crate::gate::PaidFailure {
+            at: crate::gate::now_unix().saturating_sub(30),
+            conn_id: "conn-403-01".into(),
+            host: "daily-cloudcode-pa.googleapis.com:443".into(),
+            stage: "pre_connect_status".into(),
+            status: 403,
+            reason: "license_denied".into(),
+            summary: "Лицензия PAID отклонена шлюзом (403)".into(),
+        };
+        let h_403 = headline(&Facts {
+            paid_error: Some((secs(30), err_403)),
+            answer: Some(secs(600)),
+            ..working()
+        });
+        assert_eq!(h_403.tone, Tone::Action);
+        assert_eq!(h_403.title, "Доступ в режиме PAID ограничен");
+        assert!(h_403.detail.contains("conn-403-01"), "{}", h_403.detail);
+    }
+
     fn status_with_live_relay() -> Status {
         let mut s = Status {
             admin: true,
@@ -2286,5 +2400,50 @@ mod tests {
         assert!(h.detail.contains("ag_unlocker.exe"), "{}", h.detail);
         assert!(h.detail.contains("Совместимость"), "{}", h.detail);
         assert!(h.detail.contains("Починить связь"), "{}", h.detail);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_paid_antigravity_reads_from_status_paid_apps() {
+        let s = crate::ops::Status {
+            admin: false,
+            installs: Vec::new(),
+            client_patch: crate::ops::State::Off,
+            watchdog: crate::ops::State::Off,
+            dns: crate::ops::State::Off,
+            local_proxy: crate::ops::State::Off,
+            own_proxy: crate::ops::State::Off,
+            group_proxy: crate::ops::State::Off,
+            own_proxy_configured: false,
+            group_proxy_configured: false,
+            dns_rotation: crate::ops::State::Off,
+            vpn: None,
+            own_proxy_text: String::new(),
+            custom_dns_text: String::new(),
+            paid_linux_direct_net: false,
+            paid_direct_bypass: String::new(),
+            telemetry_disable_claude: false,
+            claude_telemetry_offer: false,
+            telemetry_disable_vscode: false,
+            vscode_telemetry_offer: false,
+            relay_outdated: false,
+            relay_running: true,
+            rules: false,
+            providers: Vec::new(),
+            paid_apps: vec![crate::paid::PaidAppStatus {
+                app: crate::paid::PaidApp::AntigravityCli,
+                found: true,
+                active: true,
+                path_hint: None,
+            }],
+            paid_cli_warnings: Vec::new(),
+            paid_restart_needed: Vec::new(),
+            desktop_wsl_distro: None,
+            relay_egress: None,
+        };
+        let f = Facts::read(&s, &crate::gate::View::default(), Duration::ZERO);
+        assert!(f.paid_antigravity);
+        assert!(f.bypass_on);
+        assert!(f.rules);
     }
 }

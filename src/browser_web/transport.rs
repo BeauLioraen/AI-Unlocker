@@ -1,7 +1,7 @@
 //! One native port per extension profile. Each enabled generation owns a fresh
 //! loopback listener. OFF and route changes revoke existing tunnels as well.
 use super::{mode, network, sites, Browser, Mode, GOOGLE_CHECK};
-use crate::paid_windows::browsers;
+#[cfg(windows)]
 use mio::{Events, Interest, Poll, Token, Waker};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -205,11 +205,41 @@ impl Sockets {
     }
 }
 
+#[cfg(windows)]
+struct WakeHandle(Waker);
+
+#[cfg(windows)]
+impl WakeHandle {
+    fn wake(&self) -> io::Result<()> {
+        self.0.wake()
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WakeHandle(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl WakeHandle {
+    fn wake(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let byte = [1u8; 1];
+        let rc = unsafe { libc::write(self.0.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
 struct Route {
     port: u16,
     sockets: Arc<Sockets>,
     pac: Arc<RwLock<Option<String>>>,
-    stop: Waker,
+    stop: WakeHandle,
     listener: Option<thread::JoinHandle<()>>,
 }
 
@@ -253,7 +283,7 @@ fn serve(
     port: u16,
 ) -> io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(8)))?;
-    if browsers::client(client) != Some(browser) {
+    if network::client_browser(client) != Some(browser) {
         return client.write_all(DENIED);
     }
     let (site, host) = match request_kind(&mut client, scope) {
@@ -299,13 +329,14 @@ fn serve(
 }
 
 impl Route {
+    #[cfg(windows)]
     fn start(browser: Browser, scope: Scope, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
         let mut listener = mio::net::TcpListener::bind(([127, 0, 0, 1], 0).into())?;
         let port = listener.local_addr()?.port();
         let mut poll = Poll::new()?;
         poll.registry()
             .register(&mut listener, Token(0), Interest::READABLE)?;
-        let stop = Waker::new(poll.registry(), Token(1))?;
+        let stop = WakeHandle(Waker::new(poll.registry(), Token(1))?);
         let sockets = Arc::new(Sockets::default());
         let pac = Arc::new(RwLock::new(None));
         let pool = sockets.clone();
@@ -365,6 +396,92 @@ impl Route {
             sockets,
             pac,
             stop,
+            listener: Some(handle),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start(browser: Browser, scope: Scope, events: mpsc::SyncSender<Event>) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let sockets = Arc::new(Sockets::default());
+        let pac = Arc::new(RwLock::new(None));
+        let pool = sockets.clone();
+        let pac_ref = pac.clone();
+        let handle = thread::Builder::new()
+            .name("web-listener".into())
+            .spawn(move || {
+                let mut pollfds = [
+                    libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                while pool.open() {
+                    let client = match listener.accept() {
+                        Ok((tcp, _)) => Arc::new(tcp),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) };
+                            if rc < 0 {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                eprintln!("Browser listener wait failed: {err}");
+                                break;
+                            }
+                            if pollfds[1].revents != 0 {
+                                continue;
+                            }
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            eprintln!("Browser listener accept failed: {e}");
+                            break;
+                        }
+                    };
+                    if let Err(e) = client.set_nonblocking(false) {
+                        eprintln!("Could not configure browser socket: {e}");
+                        break;
+                    }
+                    if !pool.track(&client) {
+                        continue;
+                    }
+                    let sockets = pool.clone();
+                    let pac = pac_ref.clone();
+                    let events = events.clone();
+                    if thread::Builder::new()
+                        .name("web-tunnel".into())
+                        .spawn(move || {
+                            let _ = serve(&client, browser, scope, &sockets, &pac, &events, port);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                pool.revoke();
+            })?;
+        Ok(Self {
+            port,
+            sockets,
+            pac,
+            stop: WakeHandle(wake_write),
             listener: Some(handle),
         })
     }
@@ -591,7 +708,10 @@ pub(super) fn watch() -> io::Result<()> {
                 if sites().iter().any(|s| s.key == site && selected.allows(s)) {
                     let link = network::browser_link(browser, ip);
                     let (vpn, product) = match link {
+                        #[cfg(windows)]
                         Some(crate::relay_traffic::Link::Vpn(product)) => (true, product),
+                        #[cfg(target_os = "linux")]
+                        Some(network::Link::Vpn(product)) => (true, product),
                         _ => (false, None),
                     };
                     send(
@@ -782,6 +902,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
+        #[cfg(windows)]
         assert_eq!(
             crate::portcheck::client_pid(&peer),
             Some(std::process::id())

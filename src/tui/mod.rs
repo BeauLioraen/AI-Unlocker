@@ -132,6 +132,10 @@ enum Row {
     Install(usize),
     #[cfg(target_os = "linux")]
     PaidApp(crate::paid::PaidApp),
+    #[cfg(target_os = "linux")]
+    WebExtensionMode,
+    #[cfg(target_os = "linux")]
+    WebExtensionPrepare,
     /// The fold over «Настройки для опытных».
     Advanced,
     Provider(usize),
@@ -580,6 +584,59 @@ impl App {
                     .and_then(|s| crate::paid_linux_entries::preferred_install_for(app, &s.installs));
                 self.worker.send(Cmd::SetLinuxPaidRoute(app, !active, install));
             }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionMode => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let next = match crate::browser_web::mode() {
+                    crate::browser_web::Mode::Off => crate::browser_web::Mode::Free,
+                    crate::browser_web::Mode::Free => crate::browser_web::Mode::Paid,
+                    crate::browser_web::Mode::Paid => crate::browser_web::Mode::Off,
+                };
+                match crate::browser_web::set_mode(next) {
+                    Ok(()) => self.toast(format!("Расширение в браузере: {}", next.label())),
+                    Err(e) => self.toast(e),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionPrepare => {
+                if self.busy_refusal() {
+                    return;
+                }
+                let installed: Vec<_> = crate::browser_web::Browser::ALL
+                    .into_iter()
+                    .filter(|b| !b.installations().is_empty())
+                    .collect();
+                let Some(browser) = installed.first().copied() else {
+                    self.toast("Не найден Chrome, Chromium, Edge, Яндекс Браузер или Brave.");
+                    return;
+                };
+                let mut prepared = None;
+                let mut first_err = None;
+                for b in installed {
+                    match crate::browser_web::prepare(b) {
+                        Ok(dir) => {
+                            if prepared.is_none() {
+                                prepared = Some(dir);
+                            }
+                        }
+                        Err(e) if first_err.is_none() => first_err = Some(e),
+                        Err(_) => {}
+                    }
+                }
+                match prepared {
+                    Some(dir) => {
+                        let path = dir.display().to_string();
+                        let _ = crate::utils::set_clipboard_text(&path);
+                        self.toast(format!(
+                            "Расширение готово ({}). Папка: {path}",
+                            browser.label()
+                        ));
+                    }
+                    None => self.toast(first_err.unwrap_or_else(|| "Не удалось подготовить расширение.".into())),
+                }
+            }
             Row::Advanced => self.advanced = !self.advanced,
             Row::Provider(i) => {
                 if self.busy_refusal() {
@@ -864,6 +921,8 @@ impl App {
                     rows.push(Row::PaidApp(item.app));
                 }
             }
+            rows.push(Row::WebExtensionMode);
+            rows.push(Row::WebExtensionPrepare);
         }
         rows.push(Row::Advanced);
         if self.advanced {
@@ -932,6 +991,14 @@ impl App {
                 } else {
                     "Enter/Пробел — включить или выключить запуск этого приложения через PAID.".into()
                 }
+            }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionMode => {
+                "Enter/Пробел — переключить режим браузерного расширения: Выкл. → FREE → PAID.".into()
+            }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionPrepare => {
+                "Enter — подготовить расширение для найденных браузеров (Chrome, Chromium, Edge, Яндекс, Brave) и скопировать путь.".into()
             }
             Row::Advanced => "Детали обхода: DNS-серверы, прокси, выходы.".into(),
             Row::Provider(_) => "Пробел — включить или выключить сервер, +/- — выше или ниже в списке.".into(),
@@ -1064,6 +1131,21 @@ impl App {
                 };
                 switch_line_tagged("    ", &format!("PAID: {name}"), None, &state, busy, width)
             }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionMode => {
+                let mode = crate::browser_web::mode();
+                let state = match mode {
+                    crate::browser_web::Mode::Off => State::Off,
+                    crate::browser_web::Mode::Free => State::OffNote("FREE".into()),
+                    crate::browser_web::Mode::Paid => State::On,
+                };
+                switch_line_tagged("    ", "Расширение в браузере", None, &state, busy, width)
+            }
+            #[cfg(target_os = "linux")]
+            Row::WebExtensionPrepare => ListItem::new(Line::from(vec![Span::styled(
+                "    > Подготовить расширение для браузеров",
+                Style::new().fg(Color::Cyan),
+            )])),
             Row::Advanced => ListItem::new(Line::styled(
                 format!(
                     "{} Настройки для опытных",

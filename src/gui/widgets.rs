@@ -152,7 +152,7 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: &str) -> e
 
 /// A three-stop switch with the same track, accent and travel time as switch().
 /// Each position is an independent keyboard and pointer target.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn three_way_switch(
     ui: &mut egui::Ui,
     labels: [&str; 3],

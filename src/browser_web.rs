@@ -1,12 +1,18 @@
-//! Windows browser extension. The native host is this executable with browser-
-//! supplied arguments and framed stdio. The native protocol carries no licence,
-//! credentials, device identity, request URL or access to the general proxy.
+//! Browser extension (Windows & Linux). The native host is an isolated copy
+//! of this executable with browser-supplied arguments and framed stdio. The
+//! native protocol carries no licence, credentials, device identity, request
+//! URL or access to the general proxy.
 mod launch;
+#[cfg(target_os = "linux")]
+mod linux;
 mod network;
 mod setup;
 mod transport;
 
 use crate::paid::Device;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Browser;
+#[cfg(windows)]
 pub(crate) use crate::paid_windows::browsers::Browser;
 use serde::Deserialize;
 use std::fs;
@@ -26,13 +32,32 @@ const GOOGLE_CHECK: &str = "www.google.com";
 // User-session events are only for UI signalling, never authorization. There
 // is no stale marker when the last profile disconnects. One auto-reset signal
 // opens one settings tab even when several profiles have the extension.
+#[cfg(windows)]
 struct WebEvent(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl Drop for WebEvent {
     fn drop(&mut self) {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.0);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WebEvent {
+    kind: EventKind,
+    path: PathBuf,
+    _file: Option<fs::File>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WebEvent {
+    fn drop(&mut self) {
+        if self.kind == EventKind::Settings {
+            let _ = fs::remove_file(&self.path);
+        }
+        // `flock` is automatically released when `_file` closes.
     }
 }
 
@@ -44,6 +69,7 @@ pub(super) enum EventKind {
     CurrentVersion,
 }
 
+#[cfg(windows)]
 fn web_event(app: Browser, kind: EventKind, create: bool) -> Option<WebEvent> {
     use std::ptr;
     use windows_sys::Win32::System::Threading::{
@@ -86,6 +112,129 @@ fn web_event(app: Browser, kind: EventKind, create: bool) -> Option<WebEvent> {
     (!handle.is_null()).then(|| WebEvent(handle))
 }
 
+#[cfg(target_os = "linux")]
+fn event_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = crate::paid_linux::runtime_dir().ok()?;
+    #[cfg(test)]
+    let dir = base.join(format!("agunlocker-web-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = base.join("agunlocker-web");
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .ok()?;
+    }
+    Some(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn event_path(app: Browser, kind: EventKind) -> Option<PathBuf> {
+    let name = match kind {
+        EventKind::Presence => format!("{}.presence.lock", app.id()),
+        EventKind::Settings => format!("{}.settings", app.id()),
+        EventKind::Outdated => format!("{}.outdated.lock", app.id()),
+        EventKind::CurrentVersion => format!("{}.v.{}.lock", app.id(), crate::update::current_version()),
+    };
+    Some(event_dir()?.join(name))
+}
+
+#[cfg(target_os = "linux")]
+fn settings_lock_path(app: Browser) -> Option<PathBuf> {
+    Some(event_dir()?.join(format!("{}.settings.lock", app.id())))
+}
+
+#[cfg(target_os = "linux")]
+fn web_event(app: Browser, kind: EventKind, create: bool) -> Option<WebEvent> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = event_path(app, kind)?;
+    if kind == EventKind::Settings {
+        let lock_path = settings_lock_path(app)?;
+        if create {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&lock_path)
+                .ok()?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if rc != 0 {
+                return None;
+            }
+            return Some(WebEvent {
+                kind,
+                path,
+                _file: Some(file),
+            });
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&lock_path)
+            .ok()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return None;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Some(WebEvent {
+                kind,
+                path,
+                _file: None,
+            });
+        }
+        return None;
+    }
+    if create {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc != 0 {
+            return None;
+        }
+        return Some(WebEvent {
+            kind,
+            path,
+            _file: Some(file),
+        });
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    // Exclusive probe succeeds only if NO native host holds a shared lock.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        None
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Some(WebEvent {
+            kind,
+            path,
+            _file: None,
+        })
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_extension_outdated(ext_version: Option<&str>, current: &str) -> bool {
     match ext_version.map(str::trim).filter(|v| !v.is_empty()) {
         None => true,
@@ -120,6 +269,7 @@ pub(crate) fn outdated(app: Browser) -> bool {
         || web_event(app, EventKind::Outdated, false).is_some()
 }
 
+#[cfg(windows)]
 pub(crate) fn request_settings(app: Browser) -> bool {
     // SAFETY: the WebEvent owns a handle opened with EVENT_MODIFY_STATE.
     web_event(app, EventKind::Settings, false).is_some_and(|event| unsafe {
@@ -127,11 +277,28 @@ pub(crate) fn request_settings(app: Browser) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn request_settings(app: Browser) -> bool {
+    if web_event(app, EventKind::Settings, false).is_none() {
+        return false;
+    }
+    let Some(path) = event_path(app, EventKind::Settings) else {
+        return false;
+    };
+    crate::patch_ide::write_atomic(&path, "1").is_ok()
+}
+
 impl WebEvent {
+    #[cfg(windows)]
     fn signalled(&self) -> bool {
         // SAFETY: live event handle, zero timeout. Never block native messaging.
         (unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0) })
             == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signalled(&self) -> bool {
+        self.kind == EventKind::Settings && fs::remove_file(&self.path).is_ok()
     }
 }
 
@@ -300,6 +467,10 @@ fn from_browser_arg(s: &str) -> Option<Browser> {
         "chrome" => Some(Browser::Chrome),
         "edge" => Some(Browser::Edge),
         "yandex" => Some(Browser::Yandex),
+        #[cfg(target_os = "linux")]
+        "chromium" => Some(Browser::Chromium),
+        #[cfg(target_os = "linux")]
+        "brave" => Some(Browser::Brave),
         _ => None,
     }
 }
@@ -316,7 +487,13 @@ fn invoke(args: &[String]) -> Result<String, String> {
             set_mode(requested)?;
             Ok(requested.label().into())
         }
-        _ => Err("AI Unlocker --browser-web --prepare chrome|edge|yandex | --off | --free | --paid | --status".into()),
+        _ => {
+            #[cfg(windows)]
+            let usage = "AI Unlocker --browser-web --prepare chrome|edge|yandex | --off | --free | --paid | --status";
+            #[cfg(target_os = "linux")]
+            let usage = "AI Unlocker --browser-web --prepare chrome|chromium|edge|yandex|brave | --off | --free | --paid | --status";
+            Err(usage.into())
+        }
     }
 }
 
@@ -343,6 +520,11 @@ pub(crate) fn dispatch() -> Option<i32> {
         return Some(1);
     }
     if !first.starts_with("chrome-extension://") {
+        return None;
+    }
+    // Keep the legacy Linux Gemini tab extension working independently.
+    #[cfg(target_os = "linux")]
+    if *first == "chrome-extension://hdabeponmmcajdnbjbfpniiefogcmpbh/" {
         return None;
     }
     let valid = *first == format!("chrome-extension://{CHROME_ID}/")

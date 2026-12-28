@@ -11,6 +11,296 @@ const DESKTOP_MARK: &str = "# AI Unlocker PAID entry ";
 const CLI_MARK: &str = "#!/bin/sh\n# AI Unlocker PAID CLI\n";
 const CLI_SHADOW_MARK: &str = "# AI Unlocker PAID CLI shadow ";
 const CLI_BACKUP: &str = ".agy-agunlocker-original";
+const PERSISTENT_MARKER_FILE: &str = "paid-linux-apps.json";
+
+const VSCODE_EXT_ROOTS: &[&str] = &[
+    ".vscode",
+    ".vscode-insiders",
+    ".vscode-oss",
+    ".cursor",
+    ".windsurf",
+];
+
+const CODEX_VSCODE_BOOTSTRAP: &str = include_str!("paid_codex_vscode_bootstrap.js");
+const CODEX_VSCODE_BOOTSTRAP_START: &str = "/* AI Unlocker paid Codex VS Code proxy */";
+const CODEX_VSCODE_BOOTSTRAP_END: &str = "/* End AI Unlocker paid Codex VS Code proxy */";
+
+const AG_VSCODE_BOOTSTRAP: &str = include_str!("paid_antigravity_vscode_bootstrap.js");
+const AG_VSCODE_BOOTSTRAP_START: &str = "/* AI Unlocker paid Antigravity VS Code proxy */";
+const AG_VSCODE_BOOTSTRAP_END: &str = "/* End AI Unlocker paid Antigravity VS Code proxy */";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PersistentMarker {
+    #[serde(default = "persistent_marker_version")]
+    version: u32,
+    #[serde(default)]
+    apps: Vec<String>,
+}
+
+fn persistent_marker_version() -> u32 {
+    1
+}
+
+fn persistent_marker_path() -> PathBuf {
+    crate::dns_forwarder::log_dir().join(PERSISTENT_MARKER_FILE)
+}
+
+fn read_persistent_paid_apps_at(path: &Path) -> Vec<PaidApp> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(data) = serde_json::from_slice::<PersistentMarker>(&bytes) else {
+        return Vec::new();
+    };
+    let mut apps = Vec::new();
+    for id in data.apps {
+        if let Some(app) = PaidApp::from_id(&id) {
+            if matches!(app, PaidApp::AntigravityVscode | PaidApp::CodexVscode)
+                && !apps.contains(&app)
+            {
+                apps.push(app);
+            }
+        }
+    }
+    apps
+}
+
+pub(crate) fn persistent_paid_apps() -> Vec<PaidApp> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    read_persistent_paid_apps_at(&persistent_marker_path())
+}
+
+pub(crate) fn any_persistent_paid() -> bool {
+    !persistent_paid_apps().is_empty()
+}
+
+fn set_persistent_paid_app_at(path: &Path, app: PaidApp, active: bool) -> io::Result<()> {
+    let mut apps = read_persistent_paid_apps_at(path);
+    if active {
+        if !apps.contains(&app) {
+            apps.push(app);
+        }
+    } else {
+        apps.retain(|item| *item != app);
+    }
+    if apps.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_string_pretty(&PersistentMarker {
+        version: 1,
+        apps: apps.iter().map(|a| a.id().to_string()).collect(),
+    })
+    .map_err(io::Error::other)?;
+    atomic_entry(path, &payload, 0o600)
+}
+
+pub(crate) fn set_persistent_paid_app(app: PaidApp, active: bool) -> io::Result<()> {
+    set_persistent_paid_app_at(&persistent_marker_path(), app, active)
+}
+
+pub(crate) fn any_active_quick() -> bool {
+    if any_persistent_paid() {
+        return true;
+    }
+    if crate::gemini_linux::status().active {
+        return true;
+    }
+    for app in [
+        PaidApp::AntigravityDesktop,
+        PaidApp::AntigravityIde,
+        PaidApp::ClaudeDesktop,
+    ] {
+        let active = desktop_names(app).iter().any(|name| {
+            desktop_path(name)
+                .and_then(|path| read_user_entry(&path))
+                .is_ok_and(|entry| entry.is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK)))
+        });
+        if active {
+            return true;
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for spec in [AGY, CLAUDE, CODEX] {
+        if cli_wrapper_dir_in(spec, &[], home.as_deref()).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn vscode_ext_entrypoints_in(home: Option<&Path>, prefix: &str, fallback_main: &str) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for root in VSCODE_EXT_ROOTS {
+        let ext_root = home.join(root).join("extensions");
+        let Ok(read) = fs::read_dir(&ext_root) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let dir = item.path();
+            let name = item.file_name().to_string_lossy().to_ascii_lowercase();
+            if !dir.is_dir() || !name.starts_with(prefix) {
+                continue;
+            }
+            let main_rel = fs::read_to_string(dir.join("package.json"))
+                .ok()
+                .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+                .and_then(|val| val.get("main").and_then(|v| v.as_str()).map(str::to_string))
+                .map(|m| m.trim_start_matches("./").to_string())
+                .filter(|m| !m.is_empty() && !m.contains(".."))
+                .unwrap_or_else(|| fallback_main.to_string());
+            let mut candidate = dir.join(&main_rel);
+            if !candidate.is_file() {
+                candidate = dir.join(fallback_main);
+            }
+            if candidate.is_file() {
+                entries.push(candidate);
+            }
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+fn vscode_entrypoints(app: PaidApp) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match app {
+        PaidApp::AntigravityVscode => {
+            vscode_ext_entrypoints_in(home.as_deref(), "google.google-antigravity-", "extension.js")
+        }
+        PaidApp::CodexVscode => {
+            vscode_ext_entrypoints_in(home.as_deref(), "openai.chatgpt-", "out/extension.js")
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn bootstrap_spec(app: PaidApp) -> Option<(&'static str, &'static str, &'static str)> {
+    match app {
+        PaidApp::AntigravityVscode => Some((
+            AG_VSCODE_BOOTSTRAP,
+            AG_VSCODE_BOOTSTRAP_START,
+            AG_VSCODE_BOOTSTRAP_END,
+        )),
+        PaidApp::CodexVscode => Some((
+            CODEX_VSCODE_BOOTSTRAP,
+            CODEX_VSCODE_BOOTSTRAP_START,
+            CODEX_VSCODE_BOOTSTRAP_END,
+        )),
+        _ => None,
+    }
+}
+
+fn patch_bootstrap_source(
+    source: &str,
+    bootstrap: &str,
+    start_mark: &str,
+    end_mark: &str,
+    enable: bool,
+) -> Result<String, String> {
+    let stripped = if source.starts_with(start_mark) {
+        let (_, after) = source
+            .split_once(end_mark)
+            .ok_or_else(|| "Не удалось разобрать заголовок AI Unlocker в расширении VS Code".to_string())?;
+        after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after)
+    } else {
+        source
+    };
+    if !enable {
+        return Ok(stripped.to_string());
+    }
+    Ok(format!("{}\n{stripped}", bootstrap.trim_end()))
+}
+
+fn configure_vscode_bootstrap(app: PaidApp, enable: bool) -> io::Result<()> {
+    let Some((bootstrap, start_mark, end_mark)) = bootstrap_spec(app) else {
+        return Ok(());
+    };
+    let entries = vscode_entrypoints(app);
+    if entries.is_empty() && enable {
+        return Err(io::Error::other(format!(
+            "{}: расширение VS Code не найдено.",
+            app.label()
+        )));
+    }
+    for entry in entries {
+        let source = match fs::read_to_string(&entry) {
+            Ok(text) => text,
+            Err(e) if !enable && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let next = patch_bootstrap_source(&source, bootstrap, start_mark, end_mark, enable)
+            .map_err(io::Error::other)?;
+        if next != source {
+            crate::patch_ide::write_atomic(&entry, &next)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn repair_vscode_bootstraps(log: &dyn Fn(&str)) {
+    let active = persistent_paid_apps();
+    for app in [PaidApp::AntigravityVscode, PaidApp::CodexVscode] {
+        if !active.contains(&app) {
+            continue;
+        }
+        let Some((bootstrap, start_mark, end_mark)) = bootstrap_spec(app) else {
+            continue;
+        };
+        let expected = bootstrap.trim_end();
+        for entry in vscode_entrypoints(app) {
+            let Ok(source) = fs::read_to_string(&entry) else {
+                continue;
+            };
+            if source.starts_with(expected) {
+                continue;
+            }
+            match patch_bootstrap_source(&source, bootstrap, start_mark, end_mark, true) {
+                Ok(next) => {
+                    if let Err(err) = crate::patch_ide::write_atomic(&entry, &next) {
+                        log(&format!(
+                            "{}: не удалось восстановить прокси-загрузчик в {} ({err})",
+                            app.label(),
+                            entry.display()
+                        ));
+                    } else {
+                        log(&format!(
+                            "{}: восстановлен прокси-загрузчик PAID в {}",
+                            app.label(),
+                            entry.display()
+                        ));
+                    }
+                }
+                Err(err) => log(&format!("{}: {err}", app.label())),
+            }
+        }
+    }
+}
+
+fn ensure_paid_service_ready() -> io::Result<()> {
+    crate::background::ensure_running().map_err(io::Error::other)?;
+    if crate::proxy::wait_for_our_paid_listener(std::time::Duration::from_secs(6)).is_none() {
+        return Err(io::Error::other(
+            "Локальный прокси PAID (127.0.0.1:53130) не поднялся. Проверьте службу ag-unlocker-proxy.",
+        ));
+    }
+    Ok(())
+}
 
 /// A terminal command switched to PAID by a wrapper with the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +351,11 @@ pub(crate) fn desktop_names(app: PaidApp) -> &'static [&'static str] {
     match app {
         PaidApp::AntigravityDesktop => &["antigravity-app.desktop", "antigravity.desktop"],
         PaidApp::AntigravityIde => &["antigravity-ide.desktop"],
+        PaidApp::ClaudeDesktop => &[
+            "com.anthropic.Claude.desktop",
+            "claude-desktop.desktop",
+            "Claude.desktop",
+        ],
         _ => &[],
     }
 }
@@ -124,7 +419,7 @@ fn restore_desktop_entry(path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(not(test))]
-fn refresh_desktop_cache(apps_dir: PathBuf) {
+pub(crate) fn refresh_desktop_cache(apps_dir: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("desktop-db-refresh".into())
         .spawn(move || {
@@ -144,7 +439,7 @@ fn refresh_desktop_cache(apps_dir: PathBuf) {
 }
 
 #[cfg(test)]
-fn refresh_desktop_cache(_apps_dir: PathBuf) {}
+pub(crate) fn refresh_desktop_cache(_apps_dir: PathBuf) {}
 
 fn system_desktop_source(name: &str, xdg_data_dirs: Option<&std::ffi::OsStr>) -> Option<String> {
     let dirs = xdg_data_dirs
@@ -473,56 +768,93 @@ pub(crate) fn path_warnings(rows: &[crate::ops::InstallRow]) -> Vec<(PaidApp, St
 
 pub(crate) fn statuses(rows: &[crate::ops::InstallRow]) -> Vec<PaidAppStatus> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    APPS.into_iter()
-        .map(|app| {
-            if app == PaidApp::GeminiDesktop {
-                return crate::gemini_linux::status();
-            }
-            let discovered = is_agent_cli(app)
-                .then(|| find_agent_cli(app).and_then(|entry| entry.parent().map(Path::to_path_buf)))
-                .flatten();
-            let install_dirs: Vec<&Path> = if is_agent_cli(app) {
-                discovered.as_deref().into_iter().collect()
-            } else {
-                cli_install_dirs(app, rows)
-            };
-            let install = install_dirs.first().copied();
-            let found = if is_agent_cli(app) {
-                crate::paid_linux::executable(app, install).is_some()
-            } else if !install_dirs.is_empty() {
-                install_dirs
-                    .iter()
-                    .any(|dir| crate::paid_linux::executable(app, Some(dir)).is_some())
-            } else {
-                crate::paid_linux::executable(app, None).is_some()
-            };
-            let desktop = desktop_names(app);
-            let active = if !desktop.is_empty() {
-                desktop.iter().any(|name| {
-                    desktop_path(name)
-                        .and_then(|path| read_user_entry(&path))
-                        .is_ok_and(|entry| {
-                            entry.is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK))
-                        })
-                })
-            } else if let Some(spec) = cli_spec(app) {
-                cli_wrapper_dir_in(spec, &install_dirs, home.as_deref()).is_some()
-            } else {
-                false
-            };
-            PaidAppStatus {
-                app,
-                found,
-                active,
-                path_hint: install.map(|dir| dir.display().to_string()),
-            }
-        })
-        .collect()
+    let persistent = persistent_paid_apps();
+    let mut out = Vec::new();
+    for app in APPS {
+        if app == PaidApp::GeminiDesktop {
+            out.push(crate::gemini_linux::status());
+            continue;
+        }
+        let discovered = is_agent_cli(app)
+            .then(|| find_agent_cli(app).and_then(|entry| entry.parent().map(Path::to_path_buf)))
+            .flatten();
+        let install_dirs: Vec<&Path> = if is_agent_cli(app) {
+            discovered.as_deref().into_iter().collect()
+        } else {
+            cli_install_dirs(app, rows)
+        };
+        let install = install_dirs.first().copied();
+        let found = if is_agent_cli(app) || app == PaidApp::ClaudeDesktop {
+            crate::paid_linux::executable(app, install).is_some()
+        } else if !install_dirs.is_empty() {
+            install_dirs
+                .iter()
+                .any(|dir| crate::paid_linux::executable(app, Some(dir)).is_some())
+        } else {
+            crate::paid_linux::executable(app, None).is_some()
+        };
+        let desktop = desktop_names(app);
+        let active = if !desktop.is_empty() {
+            desktop.iter().any(|name| {
+                desktop_path(name)
+                    .and_then(|path| read_user_entry(&path))
+                    .is_ok_and(|entry| {
+                        entry.is_some_and(|(text, _)| text.starts_with(DESKTOP_MARK))
+                    })
+            })
+        } else if let Some(spec) = cli_spec(app) {
+            cli_wrapper_dir_in(spec, &install_dirs, home.as_deref()).is_some()
+        } else {
+            false
+        };
+        if app == PaidApp::ClaudeDesktop && !found && !active {
+            continue;
+        }
+        out.push(PaidAppStatus {
+            app,
+            found,
+            active,
+            path_hint: install.map(|dir| dir.display().to_string()).or_else(|| {
+                (app == PaidApp::ClaudeDesktop)
+                    .then(|| crate::paid_linux::find_claude_desktop().map(|p| p.display().to_string()))
+                    .flatten()
+            }),
+        });
+    }
+    for app in [PaidApp::AntigravityVscode, PaidApp::CodexVscode] {
+        let entries = vscode_entrypoints(app);
+        let found = !entries.is_empty();
+        let active = persistent.contains(&app);
+        out.push(PaidAppStatus {
+            app,
+            found,
+            active,
+            path_hint: entries.first().map(|p| p.display().to_string()),
+        });
+    }
+    out
 }
 
 pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Result<()> {
     if app == PaidApp::GeminiDesktop {
         return crate::gemini_linux::set(paid);
+    }
+    if matches!(app, PaidApp::AntigravityVscode | PaidApp::CodexVscode) {
+        if paid && app == PaidApp::AntigravityVscode {
+            let _ = unwrap_gemini_bin_if_wrapped();
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let agy = home.join(".gemini/bin/agy");
+                if agy.is_file() {
+                    let _ = crate::patch_binary::repatch_before_launch(&agy);
+                }
+            }
+        }
+        configure_vscode_bootstrap(app, paid)?;
+        set_persistent_paid_app(app, paid)?;
+        if paid {
+            ensure_paid_service_ready()?;
+        }
+        return Ok(());
     }
     let launcher = fs::canonicalize(std::env::current_exe()?)?;
     let desktop = desktop_names(app);
@@ -639,10 +971,22 @@ pub(crate) fn set(app: PaidApp, install: Option<&Path>, paid: bool) -> io::Resul
 pub(crate) fn restore(installs: &[PathBuf]) -> Vec<String> {
     let mut errors = Vec::new();
     let _ = unwrap_gemini_bin_if_wrapped();
+    for app in [PaidApp::AntigravityVscode, PaidApp::CodexVscode] {
+        if let Err(error) = configure_vscode_bootstrap(app, false) {
+            errors.push(format!("{}: {error}", app.label()));
+        }
+        if let Err(error) = set_persistent_paid_app(app, false) {
+            errors.push(format!("{}: {error}", app.label()));
+        }
+    }
     if let Err(error) = crate::gemini_linux::remove() {
         errors.push(format!("Gemini: {error}"));
     }
-    for app in [PaidApp::AntigravityDesktop, PaidApp::AntigravityIde] {
+    for app in [
+        PaidApp::AntigravityDesktop,
+        PaidApp::AntigravityIde,
+        PaidApp::ClaudeDesktop,
+    ] {
         let managed = desktop_names(app).iter().any(|name| {
             desktop_path(name)
                 .ok()
@@ -1517,6 +1861,113 @@ mod tests {
         assert_eq!(fs::read(&agy).unwrap(), b"\x7fELFreal-backend");
         assert!(!unwrap_gemini_bin_in(&base).unwrap());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persistent_marker_and_vscode_bootstraps_round_trip() {
+        let base = std::env::temp_dir().join(format!(
+            "ag_linux_vscode_paid_{}",
+            crate::paid::next_conn_id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let marker = base.join(PERSISTENT_MARKER_FILE);
+        assert!(read_persistent_paid_apps_at(&marker).is_empty());
+        set_persistent_paid_app_at(&marker, PaidApp::CodexVscode, true).unwrap();
+        set_persistent_paid_app_at(&marker, PaidApp::AntigravityVscode, true).unwrap();
+        assert_eq!(
+            read_persistent_paid_apps_at(&marker),
+            vec![PaidApp::CodexVscode, PaidApp::AntigravityVscode]
+        );
+        set_persistent_paid_app_at(&marker, PaidApp::CodexVscode, false).unwrap();
+        assert_eq!(
+            read_persistent_paid_apps_at(&marker),
+            vec![PaidApp::AntigravityVscode]
+        );
+        set_persistent_paid_app_at(&marker, PaidApp::AntigravityVscode, false).unwrap();
+        assert!(!marker.exists());
+
+        let ag_ext = base.join(".vscode/extensions/google.google-antigravity-1.14.0");
+        let codex_ext = base.join(".vscode/extensions/openai.chatgpt-26.51218.51550");
+        fs::create_dir_all(&ag_ext).unwrap();
+        fs::create_dir_all(codex_ext.join("out")).unwrap();
+        fs::write(ag_ext.join("package.json"), r#"{"main":"./extension.js"}"#).unwrap();
+        fs::write(ag_ext.join("extension.js"), "console.log('ag');\n").unwrap();
+        fs::write(codex_ext.join("package.json"), r#"{"main":"./out/extension.js"}"#).unwrap();
+        fs::write(codex_ext.join("out/extension.js"), "console.log('codex');\n").unwrap();
+
+        let ag_found =
+            vscode_ext_entrypoints_in(Some(&base), "google.google-antigravity-", "extension.js");
+        let codex_found =
+            vscode_ext_entrypoints_in(Some(&base), "openai.chatgpt-", "out/extension.js");
+        assert_eq!(ag_found, vec![ag_ext.join("extension.js")]);
+        assert_eq!(codex_found, vec![codex_ext.join("out/extension.js")]);
+
+        let ag_patched = patch_bootstrap_source(
+            "console.log('ag');\n",
+            AG_VSCODE_BOOTSTRAP,
+            AG_VSCODE_BOOTSTRAP_START,
+            AG_VSCODE_BOOTSTRAP_END,
+            true,
+        )
+        .unwrap();
+        assert!(ag_patched.starts_with(AG_VSCODE_BOOTSTRAP_START));
+        assert_eq!(
+            patch_bootstrap_source(
+                &ag_patched,
+                AG_VSCODE_BOOTSTRAP,
+                AG_VSCODE_BOOTSTRAP_START,
+                AG_VSCODE_BOOTSTRAP_END,
+                false,
+            )
+            .unwrap(),
+            "console.log('ag');\n"
+        );
+
+        let codex_patched = patch_bootstrap_source(
+            "console.log('codex');\n",
+            CODEX_VSCODE_BOOTSTRAP,
+            CODEX_VSCODE_BOOTSTRAP_START,
+            CODEX_VSCODE_BOOTSTRAP_END,
+            true,
+        )
+        .unwrap();
+        assert!(codex_patched.starts_with(CODEX_VSCODE_BOOTSTRAP_START));
+        assert_eq!(
+            patch_bootstrap_source(
+                &codex_patched,
+                CODEX_VSCODE_BOOTSTRAP,
+                CODEX_VSCODE_BOOTSTRAP_START,
+                CODEX_VSCODE_BOOTSTRAP_END,
+                false,
+            )
+            .unwrap(),
+            "console.log('codex');\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_desktop_prefers_official_anthropic_desktop_entry() {
+        let base = std::env::temp_dir().join(format!(
+            "ag-unlocker-claude-desktop-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let user_apps = base.join("user-apps");
+        let sys_apps = base.join("sys/applications");
+        fs::create_dir_all(&user_apps).unwrap();
+        fs::create_dir_all(&sys_apps).unwrap();
+        let entry = sys_apps.join("com.anthropic.Claude.desktop");
+        fs::write(&entry, "[Desktop Entry]\nName=Claude\nExec=claude-desktop %U\n").unwrap();
+        let picked = pick_desktop_name(
+            PaidApp::ClaudeDesktop,
+            Path::new("/usr/lib/claude-desktop/claude-desktop"),
+            &user_apps,
+            Some(base.join("sys").as_os_str()),
+        );
+        assert_eq!(picked, Some("com.anthropic.Claude.desktop"));
         let _ = fs::remove_dir_all(&base);
     }
 }

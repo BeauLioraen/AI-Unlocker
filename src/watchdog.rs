@@ -332,7 +332,7 @@ fn run() {
                 }
             }
         }
-        #[cfg(windows)]
+                #[cfg(windows)]
         if !updater_active && (unlock_subticks == 0 || !gemini_waiting_unlock.is_empty()) {
             crate::paid_windows::repair_gemini_desktop(
                 &mut gemini_waiting_unlock,
@@ -342,6 +342,10 @@ fn run() {
             if unlock_subticks == 0 {
                 crate::paid_windows::repair_codex_vscode(&log);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !updater_active && unlock_subticks == 0 {
+            crate::paid_linux_entries::repair_vscode_bootstraps(&log);
         }
 
         #[cfg(windows)]

@@ -24,23 +24,33 @@
 
     curl -fsSL https://raw.githubusercontent.com/confeden/AI-Unlocker/main/tui.sh | sh
 
-## Antigravity через PAID
+## Режим PAID на Linux
 
-В Linux доступны Antigravity 2.0, Antigravity IDE и Antigravity CLI.
+В Linux доступны:
 
-Подключите лицензию PAID в AI Unlocker и войдите в аккаунт Google в обычном
-Antigravity. На вкладке **«Интеграция»** выберите **PAID** в строке клиента.
-Закройте приложение и его фоновые процессы, затем откройте его обычным ярлыком.
-Для CLI, установленного в домашнем каталоге, используйте обычную команду `agy`.
-Для прямого запуска в обход ярлыка используйте `ag_unlocker --paid-launch`
-с идентификатором клиента (`antigravity-desktop`, `antigravity-ide` или
-`antigravity-cli`).
+- **Antigravity 2.0**, **Antigravity IDE**, **Antigravity CLI** (`agy`)
+- **Antigravity для VS Code** и **Codex для VS Code** (через встроенный прокси
+  `127.0.0.1:53130` — перезагрузите окно VS Code после включения)
+- **Claude Code**, **Codex CLI** (и **Claude Desktop**, если установлен)
+- **Gemini Web** (отдельное окно Chrome или вкладка текущего профиля)
+- **Расширение для браузеров** (Chrome, Chromium, Edge, Яндекс Браузер, Brave):
+  `FREE` — Gemini и Google AI Studio; `PAID` — также Notebook, Google Flow,
+  Google Flow Music, ChatGPT и Claude.
 
-Нужны `bubblewrap`, доступные пользовательские пространства имён Linux и
-`xdg-dbus-proxy` для доступа к связке ключей. Для графических клиентов нужна
-сессия Wayland. Прямые IP-соединения из запущенного через PAID экземпляра и его
-дочерних процессов блокируются отдельным сетевым пространством. Рабочие файлы
-в домашнем каталоге остаются доступны, в том числе находящиеся там Unix-сокеты.
+Подключите лицензию PAID в AI Unlocker. На вкладке **«Интеграция»** выберите
+**PAID** в строках нужных приложений (или нажмите **«Включить PAID»** на
+вкладке **«Обзор»**). Для запуска CLI используйте обычные команды `agy`,
+`claude`, `codex`. Для прямого запуска в обход ярлыка используйте
+`ag_unlocker --paid-launch` с идентификатором клиента (`antigravity-desktop`,
+`antigravity-ide`, `antigravity-cli`, `claude-code`, `claude-desktop`,
+`codex-cli`).
+
+Для изолированного режима нужны `bubblewrap`, доступные пользовательские
+пространства имён Linux и `xdg-dbus-proxy` для доступа к связке ключей; для
+графических клиентов — сессия Wayland (на X11 можно включить «Прямая сеть для
+инструментов PAID» в Настройках). Прямые IP-соединения из изолированного
+экземпляра и его дочерних процессов блокируются отдельным сетевым
+пространством.
 
 ## Как отключить
 

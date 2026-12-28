@@ -2,6 +2,7 @@
 {
     const aiuFs = require('node:fs');
     const aiuPath = require('node:path');
+    const aiuOs = require('node:os');
     const aiuCp = require('node:child_process');
     const aiuHttp = require('node:http');
     const aiuHttps = require('node:https');
@@ -12,28 +13,52 @@
         'codex-exec-server.exe',
         'codex-code-mode-host.exe',
         'codex-voice-host.exe',
+        'codex',
+        'codex-exec-server',
+        'codex-code-mode-host',
+        'codex-voice-host',
     ]);
 
     const aiuReadCodexPort = () => {
         try {
-            const local = process.env.LOCALAPPDATA;
-            if (!local) return null;
-            const dir = aiuPath.join(local, 'AGUnlocker');
-            const marker = aiuPath.join(dir, 'paid-proxy-enabled');
-            const policyPath = aiuPath.join(dir, 'paid-wfp-state.json');
-            if (!aiuFs.existsSync(marker) || !aiuFs.existsSync(policyPath)) return null;
-            const active = aiuFs.readFileSync(marker, 'utf8');
-            if (!active.includes('"codex-vscode"')) return null;
-            const policy = JSON.parse(aiuFs.readFileSync(policyPath, 'utf8'));
-            if (
-                Array.isArray(policy.apps)
-                && policy.apps.includes('codex-vscode')
-                && Number.isInteger(policy.port)
-                && policy.port >= 1
-                && policy.port <= 65535
-            ) {
-                return policy.port;
+            if (process.platform === 'win32') {
+                const local = process.env.LOCALAPPDATA;
+                if (!local) return null;
+                const dir = aiuPath.join(local, 'AGUnlocker');
+                const marker = aiuPath.join(dir, 'paid-proxy-enabled');
+                const policyPath = aiuPath.join(dir, 'paid-wfp-state.json');
+                if (!aiuFs.existsSync(marker) || !aiuFs.existsSync(policyPath)) return null;
+                const active = aiuFs.readFileSync(marker, 'utf8');
+                if (!active.includes('"codex-vscode"')) return null;
+                const policy = JSON.parse(aiuFs.readFileSync(policyPath, 'utf8'));
+                if (
+                    Array.isArray(policy.apps)
+                    && policy.apps.includes('codex-vscode')
+                    && Number.isInteger(policy.port)
+                    && policy.port >= 1
+                    && policy.port <= 65535
+                ) {
+                    return policy.port;
+                }
+                return null;
             }
+            const xdg = process.env.XDG_DATA_HOME;
+            const base = (xdg && xdg.trim()) ? xdg : aiuPath.join(aiuOs.homedir(), '.local', 'share');
+            const dir = aiuPath.join(base, 'agunlocker');
+            const markerPath = aiuPath.join(dir, 'paid-linux-apps.json');
+            if (!aiuFs.existsSync(markerPath)) return null;
+            const data = JSON.parse(aiuFs.readFileSync(markerPath, 'utf8'));
+            if (!data || !Array.isArray(data.apps) || !data.apps.includes('codex-vscode')) {
+                return null;
+            }
+            const portPath = aiuPath.join(dir, 'paid_proxy_port');
+            if (aiuFs.existsSync(portPath)) {
+                const saved = Number(aiuFs.readFileSync(portPath, 'utf8').trim());
+                if (Number.isInteger(saved) && saved >= 1 && saved <= 65535) {
+                    return saved;
+                }
+            }
+            return 53130;
         } catch (_) {}
         return null;
     };
@@ -46,7 +71,10 @@
         if (norm.includes('\\windowsapps\\openai.codex_')) return false;
         const base = aiuPath.win32.basename(norm);
         if (aiuCodexExes.has(base)) return true;
-        return norm.includes('\\extensions\\openai.chatgpt-') && base.endsWith('.exe');
+        if (norm.includes('\\extensions\\openai.chatgpt-')) {
+            return process.platform === 'win32' ? base.endsWith('.exe') : base.length > 0;
+        }
+        return false;
     };
 
     const aiuApplyProxyEnv = (options, port) => {

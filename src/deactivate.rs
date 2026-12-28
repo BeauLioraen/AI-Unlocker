@@ -29,6 +29,11 @@ pub fn run(manual: &[PathBuf]) -> Vec<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        if crate::browser_web::root().is_dir() {
+            if let Err(error) = crate::browser_web::set_mode(crate::browser_web::Mode::Off) {
+                return vec![error];
+            }
+        }
         let errors = crate::paid_linux_entries::restore(&targets);
         if !errors.is_empty() {
             return errors;

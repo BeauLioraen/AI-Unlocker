@@ -14,7 +14,11 @@ mod store_test;
 mod theme;
 mod widgets;
 #[cfg(windows)]
+mod tray;
+#[cfg(any(windows, target_os = "linux"))]
 mod web_extension;
+#[cfg(target_os = "linux")]
+mod linux_controls;
 #[cfg(windows)]
 mod windows_controls;
 mod update_controls;
@@ -57,6 +61,8 @@ pub struct App {
     app_update: update_controls::Update,
     #[cfg(windows)]
     startup: windows_controls::Startup,
+    #[cfg(windows)]
+    tray: tray::Tray,
 
     worker: Worker,
     events: Receiver<Event>,
@@ -149,6 +155,11 @@ impl App {
         let settings = Settings::load();
         theme::set_preference(&cc.egui_ctx, settings.theme);
         #[cfg(windows)]
+        let tray = {
+            let tray_ctx = cc.egui_ctx.clone();
+            tray::Tray::new(title(), Box::new(move || tray_ctx.request_repaint()))
+        };
+        #[cfg(any(windows, target_os = "linux"))]
         let _ = std::thread::Builder::new()
             .name("web-host-sync".into())
             .spawn(crate::browser_web::refresh_registered_host);
@@ -165,6 +176,8 @@ impl App {
             app_update: update_controls::Update::default(),
             #[cfg(windows)]
             startup: windows_controls::Startup::default(),
+            #[cfg(windows)]
+            tray,
             worker,
             events,
             status: None,
@@ -201,7 +214,15 @@ impl App {
 
     fn is_busy(&self) -> bool {
         #[cfg(windows)]
-        if self.startup.applying() || self.main_view.web.busy() {
+        if self.startup.applying() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.main_view.autostart.applying() {
+            return true;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.main_view.web.busy() {
             return true;
         }
         if self.paid_activation.busy() {
@@ -225,7 +246,36 @@ impl App {
                 crate::utils::relaunch_elevated()
             };
             if elevated {
+                self.tray.shutdown();
                 std::process::exit(0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn tick_tray(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        match self.tray.poll(minimized) {
+            tray::TrayAction::None => {}
+            tray::TrayAction::HideToTray => {
+                if self.tray.show_icon() {
+                    self.tray.note_tray_shown(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    self.tray.note_tray_shown(false);
+                }
+            }
+            tray::TrayAction::Restore => {
+                self.tray.hide_icon();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            tray::TrayAction::Exit => {
+                self.tray.shutdown();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
             }
         }
     }
@@ -329,6 +379,18 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.tick_tray(ctx);
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        self.tray.shutdown();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // By the third pass two frames have been presented, which is where a
         // renderer that was going to fail at the swap chain has failed. egui
@@ -359,6 +421,8 @@ impl eframe::App for App {
             Screen::Main => {
                 #[cfg(windows)]
                 self.startup.tick();
+                #[cfg(target_os = "linux")]
+                self.main_view.autostart.tick();
                 {
                     self.paid_activation.tick(ui.ctx());
                     for line in self.paid_activation.take_logs() {
@@ -431,6 +495,7 @@ pub fn run() -> Result<(), String> {
         eframe::NativeOptions {
             viewport: {
                 let mut vp = egui::ViewportBuilder::default()
+                    .with_app_id("ag-unlocker")
                     .with_inner_size([WIN_W, WIN_H])
                     // Width is fixed: the layout is built for one width, and
                     // only the height is the user's to change.

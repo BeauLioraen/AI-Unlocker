@@ -23,6 +23,8 @@ const APP: PaidApp = PaidApp::GeminiDesktop;
 const ENTRY: &str = "ai-unlocker-gemini.desktop";
 const MARK: &str = "# AI Unlocker Gemini Web v1\n";
 const WSL_FREE: &str = "X-AIUnlocker-WSL-Free=";
+const STARTUP_WM_CLASS: &str = "chrome-gemini.google.com__app-Default";
+const GEMINI_ICON_PNG: &[u8] = include_bytes!("../assets/gemini.png");
 const CHROME: &str = "/opt/google/chrome/chrome";
 const MISSING: &str = "Установите Google Chrome Stable для Linux с сайта Google.";
 
@@ -54,7 +56,66 @@ fn helper_path(path: &Path) -> io::Result<&str> {
         })
 }
 
-fn render(launcher: &Path, entry: &Entry) -> io::Result<String> {
+fn icon_paths() -> Option<(PathBuf, PathBuf)> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })?;
+    Some((
+        data.join("ag-unlocker/gemini-icon.png"),
+        data.join("icons/hicolor/256x256/apps/ai-unlocker-gemini.png"),
+    ))
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Не удалось определить каталог иконки Gemini."))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("icon"),
+        std::process::id()
+    ));
+    let res = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn ensure_icon() -> Option<String> {
+    let (primary, hicolor) = icon_paths()?;
+    let primary_str = primary
+        .to_str()
+        .filter(|s| !s.contains(['\n', '\r', '\0']))?
+        .to_owned();
+    write_atomic_bytes(&primary, GEMINI_ICON_PNG).ok()?;
+    let _ = write_atomic_bytes(&hicolor, GEMINI_ICON_PNG);
+    Some(primary_str)
+}
+
+fn render_with_icon(launcher: &Path, entry: &Entry, icon: &str) -> io::Result<String> {
     let route = if entry.paid { "PAID" } else { "FREE" };
     let windows = match entry.windows_free.as_deref() {
         Some(path) => format!("{WSL_FREE}{}\n", helper_path(path)?),
@@ -63,10 +124,14 @@ fn render(launcher: &Path, entry: &Entry) -> io::Result<String> {
     Ok(format!(
         "{MARK}[Desktop Entry]\nType=Application\nName=Gemini (AI Unlocker)\n\
          Comment=Gemini Web · {route}\nExec={} {FLAG} --gui\n\
-         Icon=google-chrome\nTerminal=false\nCategories=Network;\n\
+         Icon={icon}\nStartupWMClass={STARTUP_WM_CLASS}\nTerminal=false\nCategories=Network;\n\
          StartupNotify=false\nX-AIUnlocker-Route={route}\n{windows}",
         desktop_arg(launcher)?
     ))
+}
+
+fn render(launcher: &Path, entry: &Entry) -> io::Result<String> {
+    render_with_icon(launcher, entry, "google-chrome")
 }
 
 // The route is read at launch under the same lock as the switch. A cached
@@ -128,13 +193,18 @@ pub(crate) fn status() -> PaidAppStatus {
     }
 }
 
-fn write_entry(path: &Path, launcher: &Path, entry: &Entry) -> io::Result<()> {
-    let text = render(launcher, entry)?;
+fn write_entry_with_icon(path: &Path, launcher: &Path, entry: &Entry, icon: &str) -> io::Result<()> {
+    let text = render_with_icon(launcher, entry, icon)?;
     read_entry(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     atomic_entry(path, &text, 0o644)
+}
+
+#[cfg(test)]
+fn write_entry(path: &Path, launcher: &Path, entry: &Entry) -> io::Result<()> {
+    write_entry_with_icon(path, launcher, entry, "google-chrome")
 }
 
 pub(crate) fn set(paid: bool) -> io::Result<()> {
@@ -172,7 +242,17 @@ fn configure(route: Option<bool>, free: FreeChoice<'_>) -> io::Result<()> {
             entry.windows_free = Some(helper.to_owned());
         }
     }
-    write_entry(&path, &fs::canonicalize(std::env::current_exe()?)?, &entry)
+    let icon = ensure_icon();
+    write_entry_with_icon(
+        &path,
+        &fs::canonicalize(std::env::current_exe()?)?,
+        &entry,
+        icon.as_deref().unwrap_or("google-chrome"),
+    )?;
+    if let Some(apps_dir) = path.parent() {
+        crate::paid_linux_entries::refresh_desktop_cache(apps_dir.to_path_buf());
+    }
+    Ok(())
 }
 
 pub(crate) fn remove() -> io::Result<()> {
@@ -185,6 +265,15 @@ pub(crate) fn remove() -> io::Result<()> {
     tab::remove_locked()?;
     if has_entry {
         fs::remove_file(path)?;
+    }
+    if let Some((primary, hicolor)) = icon_paths() {
+        for icon in [primary, hicolor] {
+            if let Err(err) = fs::remove_file(icon) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -772,5 +861,25 @@ mod tests {
                 && ((app && editor) || consent)
                 && !dom.contains("ERR_TUNNEL_CONNECTION_FAILED")
         );
+    }
+
+    #[test]
+    fn desktop_entry_sets_gemini_startup_wm_class_and_custom_icon() {
+        let entry = Entry {
+            paid: true,
+            windows_free: None,
+        };
+        let rendered = render_with_icon(
+            Path::new("/opt/aiu/ag_unlocker"),
+            &entry,
+            "/opt/aiu/gemini-icon.png",
+        )
+        .unwrap();
+        assert!(rendered
+            .lines()
+            .any(|l| l == "Icon=/opt/aiu/gemini-icon.png"));
+        assert!(rendered
+            .lines()
+            .any(|l| l == "StartupWMClass=chrome-gemini.google.com__app-Default"));
     }
 }

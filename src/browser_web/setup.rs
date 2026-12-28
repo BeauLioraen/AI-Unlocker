@@ -5,15 +5,25 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ,
 };
 
+#[cfg(windows)]
 const NATIVE_HOST_EXE: &str = "ag_web_host.exe";
+#[cfg(target_os = "linux")]
+const NATIVE_HOST_EXE: &str = "ag_web_host";
+#[cfg(windows)]
 const APP_COMPAT_LAYERS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
 
 const PUBLIC_KEY: &str = include_str!("../../windows/ai-unlocker/chromium-key.txt");
@@ -102,10 +112,12 @@ fn native_manifest(executable: &Path) -> Value {
     })
 }
 
+#[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(windows)]
 fn key_for(app: Browser) -> Vec<u16> {
     // Yandex Browser on Windows reads Chrome and Chromium registrations,
     // not Software\Yandex\YandexBrowser\NativeMessagingHosts.
@@ -116,6 +128,7 @@ fn key_for(app: Browser) -> Vec<u16> {
     wide(&format!(r"Software\{vendor}\NativeMessagingHosts\{HOST}"))
 }
 
+#[cfg(windows)]
 fn registration(key: &[u16]) -> Result<Option<PathBuf>, String> {
     let mut value = vec![0u16; 32768];
     let mut bytes = (value.len() * 2) as u32;
@@ -143,6 +156,7 @@ fn registration(key: &[u16]) -> Result<Option<PathBuf>, String> {
     }
 }
 
+#[cfg(windows)]
 fn register(key: &[u16], path: &Path) -> Result<(), String> {
     if let Some(old) = registration(key)? {
         return if old == path {
@@ -171,6 +185,7 @@ fn register(key: &[u16], path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub(super) fn ensure_directory(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Не найден локальный профиль Windows.".into());
@@ -179,10 +194,38 @@ pub(super) fn ensure_directory(path: &Path) -> Result<(), String> {
     check_kind(path, true)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn ensure_directory(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Не найден каталог данных пользователя Linux.".into());
+    }
+    if !path.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| e.to_string())?;
+    }
+    check_kind(path, true)
+}
+
+#[cfg(windows)]
 fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     const REPARSE: u32 = 0x400;
     if meta.file_attributes() & REPARSE != 0 || meta.is_dir() != directory {
+        return Err(format!("Неподходящий путь расширения: {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink()
+        || meta.is_dir() != directory
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
         return Err(format!("Неподходящий путь расширения: {}", path.display()));
     }
     Ok(())
@@ -256,17 +299,20 @@ fn install_files(dir: &Path, executable: &Path) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
+#[cfg(windows)]
 pub(super) fn has_runasadmin_flag(value: &str) -> bool {
     value
         .split_ascii_whitespace()
         .any(|tok| tok.eq_ignore_ascii_case("RUNASADMIN"))
 }
 
+#[cfg(windows)]
 fn normalized_compat_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
 }
 
+#[cfg(windows)]
 fn read_layers_value(hive: windows_sys::Win32::System::Registry::HKEY, path: &Path) -> Option<String> {
     let subkey = wide(APP_COMPAT_LAYERS);
     let value_name = wide(&normalized_compat_path(path));
@@ -291,11 +337,17 @@ fn read_layers_value(hive: windows_sys::Win32::System::Registry::HKEY, path: &Pa
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
+#[cfg(windows)]
 pub(crate) fn exe_has_runasadmin(path: &Path) -> bool {
     [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
         .filter_map(|hive| read_layers_value(hive, path))
         .any(|val| has_runasadmin_flag(&val))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn exe_has_runasadmin(_path: &Path) -> bool {
+    false
 }
 
 pub(super) fn registered_native_host_path_in(dir: &Path) -> Option<PathBuf> {
@@ -305,12 +357,32 @@ pub(super) fn registered_native_host_path_in(dir: &Path) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+#[cfg(windows)]
 fn any_browser_registered(native: &Path) -> bool {
     Browser::ALL.into_iter().any(|app| {
         registration(&key_for(app))
             .ok()
             .flatten()
             .is_some_and(|p| p == native)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn nmh_manifest_path(app: Browser) -> Option<PathBuf> {
+    Some(app.nmh_dir()?.join(format!("{HOST}.json")))
+}
+
+#[cfg(target_os = "linux")]
+fn any_browser_registered(host_exe: &Path) -> bool {
+    Browser::ALL.into_iter().any(|app| {
+        nmh_manifest_path(app).is_some_and(|manifest| {
+            read_optional(&manifest)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| v.get("path")?.as_str().map(PathBuf::from))
+                .is_some_and(|p| p == host_exe)
+        })
     })
 }
 
@@ -326,6 +398,8 @@ pub(super) fn sync_native_host_exe(dir: &Path, source: &Path) -> Result<PathBuf,
         check_kind(&target, false)?;
         if let Ok(existing_bytes) = fs::read(&target) {
             if existing_bytes.len() == source_bytes.len() && digest(&existing_bytes) == source_digest {
+                #[cfg(target_os = "linux")]
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
                 return Ok(target);
             }
         }
@@ -336,6 +410,8 @@ pub(super) fn sync_native_host_exe(dir: &Path, source: &Path) -> Result<PathBuf,
         let _ = fs::remove_file(&tmp);
         return Err(format!("Не удалось обновить {NATIVE_HOST_EXE}: {e}"));
     }
+    #[cfg(target_os = "linux")]
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
     if let Err(rename_err) = fs::rename(&tmp, &target) {
         if target.exists() {
             let _ = fs::remove_file(&old);
@@ -354,6 +430,7 @@ pub(super) fn sync_native_host_exe(dir: &Path, source: &Path) -> Result<PathBuf,
     Ok(target)
 }
 
+#[cfg(windows)]
 pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
     let key = key_for(app);
     let dir = root();
@@ -368,10 +445,48 @@ pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
+#[cfg(target_os = "linux")]
+fn write_linux_nmh_manifest(manifest_path: &Path, host_exe: &Path) -> Result<(), String> {
+    if let Some(parent) = manifest_path.parent() {
+        ensure_directory(parent)?;
+    }
+    let expected = native_manifest(host_exe).to_string();
+    if let Some(existing) = read_optional(manifest_path)? {
+        if existing.as_slice() == expected.as_bytes() {
+            return Ok(());
+        }
+        let same_host = serde_json::from_slice::<Value>(&existing)
+            .ok()
+            .and_then(|v| v.get("path")?.as_str().map(PathBuf::from))
+            .is_some_and(|p| p == host_exe);
+        if !same_host {
+            return Err("У расширения уже есть другое подключение. Оно сохранено.".into());
+        }
+    }
+    crate::patch_binary::write_atomic(manifest_path, expected.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare(app: Browser) -> Result<PathBuf, String> {
+    let dir = root();
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let host_exe = sync_native_host_exe(&dir, &executable)?;
+    let folder = install_files(&dir, &host_exe)?;
+    let manifest_path =
+        nmh_manifest_path(app).ok_or("Не найден каталог NativeMessagingHosts для браузера.")?;
+    write_linux_nmh_manifest(&manifest_path, &host_exe)?;
+    Ok(folder)
+}
+
 pub(crate) fn refresh_registered_host() {
     let dir = root();
     let native = dir.join("native-chromium.json");
-    if !native.is_file() || !any_browser_registered(&native) {
+    #[cfg(windows)]
+    let registered = native.is_file() && any_browser_registered(&native);
+    #[cfg(target_os = "linux")]
+    let registered = native.is_file() && any_browser_registered(&dir.join(NATIVE_HOST_EXE));
+    if !registered {
         return;
     }
     let Ok(executable) = std::env::current_exe() else {
@@ -486,8 +601,11 @@ mod tests {
 
     #[test]
     fn limited_permissions_and_stable_native_identity() {
-        assert_eq!(key_for(Browser::Yandex), key_for(Browser::Chrome));
-        assert_ne!(key_for(Browser::Edge), key_for(Browser::Chrome));
+        #[cfg(windows)]
+        {
+            assert_eq!(key_for(Browser::Yandex), key_for(Browser::Chrome));
+            assert_ne!(key_for(Browser::Edge), key_for(Browser::Chrome));
+        }
         let m = manifest();
         assert_eq!(m["name"], "AI Unlocker");
         assert_eq!(m["incognito"], "not_allowed");
@@ -548,6 +666,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn detects_runasadmin_flag_tokens_case_insensitively() {
         assert!(has_runasadmin_flag("RUNASADMIN"));

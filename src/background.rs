@@ -1454,7 +1454,11 @@ mod windows_impl {
 // unprivileged half that already lifts the region gate through a permitted exit.
 #[cfg(not(target_os = "windows"))]
 mod unix_impl {
+    #[cfg(target_os = "linux")]
+    use std::env;
     use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::path::PathBuf;
     #[cfg(not(target_os = "macos"))]
     use std::process::Command;
@@ -1540,7 +1544,15 @@ mod unix_impl {
             .unwrap_or(false)
     }
 
-    /// No versioned relay on Linux, so nothing to call outdated.
+    /// True when the installed `ag_proxy` predates this binary's `RELAY_VERSION`.
+    #[cfg(target_os = "linux")]
+    pub fn relay_is_outdated() -> bool {
+        installed_exe().exists()
+            && crate::dns_forwarder::installed_version() < crate::dns_forwarder::RELAY_VERSION
+    }
+
+    /// No versioned relay on macOS, so nothing to call outdated.
+    #[cfg(target_os = "macos")]
     pub fn relay_is_outdated() -> bool {
         false
     }
@@ -1720,6 +1732,124 @@ mod unix_impl {
             let _ = fs::remove_dir(install_dir());
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    const AUTOSTART_FILE: &str = "ag-unlocker.desktop";
+
+    #[cfg(target_os = "linux")]
+    fn autostart_path() -> Result<PathBuf, String> {
+        if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("autostart").join(AUTOSTART_FILE));
+        }
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "не задана переменная HOME".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("autostart")
+            .join(AUTOSTART_FILE))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn escape_desktop_exec(path: &Path) -> String {
+        let s = path.display().to_string();
+        if s.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`')) {
+            let escaped = s
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`");
+            format!("\"{escaped}\"")
+        } else {
+            s
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn autostart_desktop_entry(exe: &Path) -> String {
+        let icon = exe
+            .parent()
+            .map(|dir| dir.join("icon.png"))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "ag-unlocker".to_string());
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=AI Unlocker\n\
+             Exec={exec}\n\
+             Icon={icon}\n\
+             StartupWMClass=ag-unlocker\n\
+             Terminal=false\n\
+             X-GNOME-Autostart-enabled=true\n",
+            exec = escape_desktop_exec(exe)
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_autostart_at(path: &Path, exe: &Path, enabled: bool) -> Result<bool, String> {
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("не создать {}: {e}", parent.display()))?;
+            }
+            let tmp = path.with_extension("desktop.tmp");
+            fs::write(&tmp, autostart_desktop_entry(exe))
+                .map_err(|e| format!("не записать {}: {e}", tmp.display()))?;
+            fs::rename(&tmp, path)
+                .map_err(|e| format!("не сохранить {}: {e}", path.display()))?;
+            Ok(true)
+        } else {
+            match fs::remove_file(path) {
+                Ok(()) => Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(format!("не удалить {}: {e}", path.display())),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn autostart(enabled: Option<bool>) -> Result<bool, String> {
+        let path = autostart_path()?;
+        let Some(enable) = enabled else {
+            return Ok(path.exists());
+        };
+        let exe = match env::current_exe() {
+            Ok(p) => p,
+            Err(_) => installed_exe(),
+        };
+        set_autostart_at(&path, &exe, enable)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn linux_autostart_round_trip() {
+            let dir = std::env::temp_dir().join(format!(
+                "ag-unlocker-autostart-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let desktop = dir.join("autostart").join(AUTOSTART_FILE);
+            let exe = Path::new("/opt/AI Unlocker/ag_unlocker");
+            assert!(!desktop.exists());
+            assert!(set_autostart_at(&desktop, exe, true).unwrap());
+            let content = fs::read_to_string(&desktop).unwrap();
+            assert!(content.contains("Type=Application"));
+            assert!(content.contains("Name=AI Unlocker"));
+            assert!(content.contains("Exec=\"/opt/AI Unlocker/ag_unlocker\""));
+            assert!(content.contains("StartupWMClass=ag-unlocker"));
+            assert!(content.contains("Icon=ag-unlocker"));
+            assert!(content.contains("X-GNOME-Autostart-enabled=true"));
+            assert!(!set_autostart_at(&desktop, exe, false).unwrap());
+            assert!(!desktop.exists());
+            // Second disable is a quiet no-op.
+            assert!(!set_autostart_at(&desktop, exe, false).unwrap());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     // ---- macOS: launchd user agents in place of the systemd user units (S80).

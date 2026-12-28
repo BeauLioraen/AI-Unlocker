@@ -275,7 +275,11 @@ impl Panel {
         if self.installed.is_empty() {
             widgets::hint(
                 ui,
-                "Установите Google Chrome, Microsoft Edge или Яндекс Браузер.",
+                if cfg!(target_os = "linux") {
+                    "Установите Google Chrome, Chromium, Microsoft Edge, Яндекс Браузер или Brave."
+                } else {
+                    "Установите Google Chrome, Microsoft Edge или Яндекс Браузер."
+                },
             );
         } else {
             ui.add_space(4.0);
@@ -454,6 +458,7 @@ mod tests {
         assert!(panel.copied.is_some_and(|(kind, _)| kind == target));
     }
 
+    #[cfg(windows)]
     fn labels(legacy: bool) -> Vec<String> {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
@@ -495,6 +500,7 @@ mod tests {
         text
     }
 
+    #[cfg(windows)]
     #[test]
     fn one_switch_for_all_connected_profiles_with_separate_setup_buttons() {
         let labels = labels(false);
@@ -532,6 +538,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn old_policy_is_removed_before_offering_extension_activation() {
         let labels = labels(true);
@@ -543,6 +550,7 @@ mod tests {
             .any(|s| s == "Подключить Chrome" || s == "PAID"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn outdated_extension_shows_update_button_instruction() {
         let ctx = egui::Context::default();

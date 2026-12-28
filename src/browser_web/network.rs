@@ -1,19 +1,32 @@
 //! Observe Windows proxy settings and browser socket evidence. Nothing in this
 //! module changes the network, probes a destination, or stores visited addresses.
 use super::Browser;
+#[cfg(windows)]
 use crate::paid_windows::browsers;
+#[cfg(windows)]
 use crate::relay_traffic::{sources_link, Link};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+#[cfg(windows)]
 use std::ptr;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, ERROR_INSUFFICIENT_BUFFER};
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper as ip;
+#[cfg(windows)]
 use windows_sys::Win32::Networking::{
     WinHttp as http,
     WinSock::{AF_INET, AF_INET6},
 };
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Link {
+    #[allow(dead_code)]
+    Vpn(Option<String>),
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SystemProxy {
@@ -151,6 +164,7 @@ fn is_valid_wpad_url(url: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+#[cfg(windows)]
 unsafe fn read_wide_bounded(ptr: *const u16, max_len: usize) -> Option<String> {
     if ptr.is_null() {
         return None;
@@ -170,11 +184,13 @@ unsafe fn read_wide_bounded(ptr: *const u16, max_len: usize) -> Option<String> {
 /// Chrome's PAC API replaces a profile setting. Only layer it over a confirmed
 /// direct connection. Windows enables auto-detection by default even when no
 /// WPAD server exists, so check the result, not just the checkbox.
+#[cfg(windows)]
 #[derive(Default)]
 pub(super) struct ProxyCheck {
     auto: Option<(Instant, SystemProxy)>,
 }
 
+#[cfg(windows)]
 impl ProxyCheck {
     pub(super) fn read(&mut self) -> SystemProxy {
         use SystemProxy::*;
@@ -256,6 +272,7 @@ impl ProxyCheck {
 
 /// Match the browser on the native messaging pipes, including launches through
 /// an intermediate shell. A manually supplied extension ID is insufficient.
+#[cfg(windows)]
 pub(super) fn browser_parent() -> Option<Browser> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::{
@@ -278,9 +295,175 @@ pub(super) fn browser_parent() -> Option<Browser> {
     None
 }
 
-// MIB_TCP[6]TABLE_OWNER_PID has a DWORD count followed by 4-byte aligned rows.
-// Reject mixed or ambiguous routes: a tunnel adapter existing on the machine
-// does not prove that the browser used it for this main-frame response.
+#[cfg(windows)]
+pub(super) fn client_browser(client: &TcpStream) -> Option<Browser> {
+    browsers::client(client)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct ProxyCheck {
+    cached: Option<(Instant, SystemProxy)>,
+}
+
+#[cfg(target_os = "linux")]
+fn has_proxy_env_vars() -> bool {
+    std::env::vars_os().any(|(key, value)| {
+        !value.is_empty()
+            && matches!(
+                key.to_string_lossy().to_ascii_lowercase().as_str(),
+                "http_proxy"
+                    | "https_proxy"
+                    | "all_proxy"
+                    | "ftp_proxy"
+                    | "auto_proxy"
+                    | "socks_proxy"
+            )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn check_kde_proxy_in(content: &str) -> Option<SystemProxy> {
+    let mut in_section = false;
+    let mut proxy_type: Option<u32> = None;
+    let mut pac_script: Option<&str> = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == "[Proxy Settings]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "ProxyType" => proxy_type = v.trim().parse().ok(),
+                "Proxy Config Script" => pac_script = Some(v.trim()),
+                _ => {}
+            }
+        }
+    }
+    match proxy_type? {
+        0 => Some(SystemProxy::Direct),
+        2 => {
+            if let Some(url) = pac_script.filter(|s| !s.is_empty()) {
+                if let Some((port, path)) = parse_local_nova_pac_url(url) {
+                    if let Some((body, digest)) = fetch_nova_pac(port, &path) {
+                        return Some(SystemProxy::NovaPac { body, digest });
+                    }
+                }
+            }
+            Some(SystemProxy::Configured)
+        }
+        _ => Some(SystemProxy::Configured),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProxyCheck {
+    pub(super) fn read(&mut self) -> SystemProxy {
+        if let Some((at, ref res)) = self.cached {
+            if at.elapsed() < Duration::from_secs(10) {
+                return res.clone();
+            }
+        }
+        let result = if has_proxy_env_vars() {
+            SystemProxy::Configured
+        } else {
+            let gnome = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.system.proxy", "mode"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string());
+            match gnome.as_deref() {
+                Some("manual") => SystemProxy::Configured,
+                Some("auto") => {
+                    let url = std::process::Command::new("gsettings")
+                        .args(["get", "org.gnome.system.proxy", "autoconfig-url"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string());
+                    if let Some((port, path)) = url.as_deref().and_then(parse_local_nova_pac_url) {
+                        if let Some((body, digest)) = fetch_nova_pac(port, &path) {
+                            SystemProxy::NovaPac { body, digest }
+                        } else {
+                            SystemProxy::Configured
+                        }
+                    } else {
+                        SystemProxy::Configured
+                    }
+                }
+                Some("none") => SystemProxy::Direct,
+                _ => {
+                    let kde = std::env::var_os("XDG_CONFIG_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+                        .and_then(|dir| std::fs::read_to_string(dir.join("kioslaverc")).ok())
+                        .and_then(|text| check_kde_proxy_in(&text));
+                    kde.unwrap_or(SystemProxy::Direct)
+                }
+            }
+        };
+        self.cached = Some((Instant::now(), result.clone()));
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn browser_parent() -> Option<Browser> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() };
+    let mut cur = unsafe { libc::getppid() as u32 };
+    for _ in 0..4 {
+        if cur <= 1 {
+            break;
+        }
+        let proc_dir = format!("/proc/{cur}");
+        if !std::fs::metadata(&proc_dir).is_ok_and(|m| m.uid() == uid) {
+            return None;
+        }
+        if let Ok(exe) = std::fs::read_link(format!("{proc_dir}/exe")) {
+            if let Some(browser) = Browser::for_image(&exe) {
+                return Some(browser);
+            }
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("{proc_dir}/stat")) else {
+            break;
+        };
+        let Some(ppid) = crate::paid_linux::parse_proc_stat_ppid(&stat) else {
+            break;
+        };
+        if ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn client_browser(client: &TcpStream) -> Option<Browser> {
+    let peer = client.peer_addr().ok()?;
+    let local = client.local_addr().ok()?;
+    if !peer.ip().is_loopback() || !local.ip().is_loopback() {
+        return None;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let pid = crate::paid_linux::find_loopback_peer_pid(peer.port(), local.port(), uid)?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Browser::for_image(&exe)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn browser_link(_browser: Browser, _remote: IpAddr) -> Option<Link> {
+    None
+}
+
+#[cfg(windows)]
 pub(super) fn browser_link(browser: Browser, remote: IpAddr) -> Option<Link> {
     let remote = remote.to_canonical();
     if remote.is_loopback() || remote.is_unspecified() {
@@ -460,6 +643,23 @@ mod tests {
 
         let p_404 = serve_once("HTTP/1.1 404 Not Found\r\nX-Nova-PAC: 1\r\n\r\nFindProxyForURL");
         assert!(fetch_nova_pac(p_404, "/nova.pac").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_kde_proxy_types_correctly() {
+        assert_eq!(
+            check_kde_proxy_in("[Proxy Settings]\nProxyType=0\n"),
+            Some(SystemProxy::Direct)
+        );
+        assert_eq!(
+            check_kde_proxy_in("[Proxy Settings]\nProxyType=1\n"),
+            Some(SystemProxy::Configured)
+        );
+        assert_eq!(
+            check_kde_proxy_in("[Other]\nProxyType=1\n"),
+            None
+        );
     }
 
     #[test]

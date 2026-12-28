@@ -25,15 +25,47 @@ const PRIVATE_MOUNTS: [&str; 6] = ["/proc", "/dev", "/sys", "/tmp", "/run", "/va
 
 struct Session {
     dir: PathBuf,
+    app_tmp: Option<PathBuf>,
     bus: Option<(UnixStream, Child)>,
 }
 
+fn uses_shared_app_tmp(app: PaidApp) -> bool {
+    matches!(
+        app,
+        PaidApp::AntigravityDesktop | PaidApp::AntigravityIde | PaidApp::ClaudeDesktop
+    )
+}
+
+pub(crate) fn app_tmp_dir(app: PaidApp) -> io::Result<PathBuf> {
+    Ok(crate::paid_linux::runtime_dir()?
+        .join("agunlocker-paid-tmp")
+        .join(app.id()))
+}
+
 impl Session {
-    fn new() -> io::Result<Self> {
+    fn new(app: PaidApp) -> io::Result<Self> {
         let dir = crate::paid_linux::runtime_dir()?
             .join(format!("agunlocker-paid-{}", crate::paid::next_conn_id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        Ok(Self { dir, bus: None })
+        let app_tmp = if uses_shared_app_tmp(app) {
+            let tmp = app_tmp_dir(app)?;
+            if let Some(parent) = tmp.parent() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let _ = fs::remove_dir_all(&tmp);
+            fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+            Some(tmp)
+        } else {
+            None
+        };
+        Ok(Self {
+            dir,
+            app_tmp,
+            bus: None,
+        })
     }
 
     fn start_bus(&mut self) -> io::Result<PathBuf> {
@@ -77,6 +109,9 @@ impl Drop for Session {
             let _ = fs::remove_file(self.dir.join(file));
         }
         let _ = fs::remove_dir(&self.dir);
+        if let Some(tmp) = &self.app_tmp {
+            let _ = fs::remove_dir_all(tmp);
+        }
     }
 }
 
@@ -120,8 +155,13 @@ fn sandbox_command(app: PaidApp, session: &mut Session, socket: &Path) -> io::Re
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
-        "/tmp",
+    ]);
+    if let Some(tmp) = &session.app_tmp {
+        bind(&mut command, tmp, Path::new("/tmp"), false);
+    } else {
+        command.args(["--tmpfs", "/tmp"]);
+    }
+    command.args([
         "--tmpfs",
         "/run",
         "--tmpfs",
@@ -257,7 +297,7 @@ fn launch_isolated(app: PaidApp, executable: &Path, args: Vec<OsString>) -> io::
             "Установите пакет bubblewrap.",
         ));
     }
-    let mut session = Session::new()?;
+    let mut session = Session::new(app)?;
     let socket = session.dir.join("proxy.sock");
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
@@ -471,7 +511,7 @@ mod tests {
     #[test]
     #[ignore = "requires bwrap, network namespaces, and python3 on Linux"]
     fn paid_sandbox_exposes_the_proxy_without_host_network_or_ipc() {
-        let mut session = Session::new().unwrap();
+        let mut session = Session::new(PaidApp::AntigravityCli).unwrap();
         let endpoint = session.dir.join("proxy.sock");
         let local = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let host_port = local.local_addr().unwrap().port().to_string();
@@ -520,7 +560,7 @@ with socket.socket(socket.AF_UNIX) as client:
 
     #[test]
     fn sandbox_command_unsets_free_proxy_var() {
-        let mut session = Session::new().unwrap();
+        let mut session = Session::new(PaidApp::AntigravityCli).unwrap();
         let endpoint = session.dir.join("proxy.sock");
         let cmd = sandbox_command(PaidApp::AntigravityCli, &mut session, &endpoint).unwrap();
         let args: Vec<String> = cmd
@@ -538,7 +578,7 @@ with socket.socket(socket.AF_UNIX) as client:
     #[test]
     fn sandbox_command_allows_agent_clis_without_wayland() {
         for app in [PaidApp::ClaudeCode, PaidApp::CodexCli] {
-            let mut session = Session::new().unwrap();
+            let mut session = Session::new(app).unwrap();
             let endpoint = session.dir.join("proxy.sock");
             let cmd = sandbox_command(app, &mut session, &endpoint).unwrap();
             let args: Vec<String> = cmd
@@ -550,5 +590,25 @@ with socket.socket(socket.AF_UNIX) as client:
                 "CLI {app:?} must not require or bind WAYLAND_DISPLAY"
             );
         }
+    }
+
+    #[test]
+    fn electron_desktop_binds_private_app_tmp() {
+        let mut session = Session::new(PaidApp::ClaudeDesktop).unwrap();
+        let endpoint = session.dir.join("proxy.sock");
+        let cmd = sandbox_command(PaidApp::ClaudeDesktop, &mut session, &endpoint).unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_tmp = app_tmp_dir(PaidApp::ClaudeDesktop)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == expected_tmp && w[2] == "/tmp"),
+            "expected --bind {expected_tmp} /tmp in bwrap args: {args:?}"
+        );
     }
 }

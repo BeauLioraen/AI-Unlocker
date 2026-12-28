@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 const NAVIGATE: &str = include_str!("open_extensions.ps1");
 const MANUAL: &str =
     "Скопируйте адрес страницы расширений и вставьте его в адресную строку браузера.";
@@ -16,6 +17,10 @@ pub(crate) fn setup_page(app: Browser) -> &'static str {
         Browser::Chrome => "chrome://extensions/",
         Browser::Edge => "edge://extensions/",
         Browser::Yandex => "browser://extensions/",
+        #[cfg(target_os = "linux")]
+        Browser::Chromium => "chrome://extensions/",
+        #[cfg(target_os = "linux")]
+        Browser::Brave => "brave://extensions/",
     }
 }
 
@@ -33,6 +38,7 @@ h1{{font-size:24px}}code{{display:block;user-select:all;padding:12px 16px;border
     )
 }
 
+#[cfg(windows)]
 pub(crate) fn open_settings(app: Browser) -> Result<(), String> {
     if super::request_settings(app) {
         return Ok(());
@@ -69,6 +75,7 @@ pub(crate) fn open_settings(app: Browser) -> Result<(), String> {
     opened
 }
 
+#[cfg(windows)]
 fn open_guide(app: Browser, exe: &Path, guide: &Path) -> Result<(), String> {
     Command::new(exe)
         .arg("--new-window")
@@ -97,10 +104,46 @@ fn open_guide(app: Browser, exe: &Path, guide: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn open_settings(app: Browser) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if super::request_settings(app) {
+        return Ok(());
+    }
+    let dir = super::root();
+    super::setup::ensure_directory(&dir)?;
+    let guide = dir.join("setup-guide.html");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&guide)
+        .map_err(|_| MANUAL)?;
+    file.write_all(guide_html(app).as_bytes())
+        .map_err(|_| MANUAL)?;
+    drop(file);
+    let url = format!("file://{}", guide.display());
+    if let Some(exe) = app.installations().into_iter().next() {
+        Command::new(exe)
+            .arg("--new-window")
+            .arg(&url)
+            .spawn()
+            .map_err(|_| MANUAL)?;
+        return Ok(());
+    }
+    Command::new("xdg-open")
+        .arg(&url)
+        .spawn()
+        .map_err(|_| MANUAL)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn setup_targets_are_internal_and_the_guide_is_offline() {
         assert_eq!(
@@ -117,6 +160,17 @@ mod tests {
             assert!(html.contains("default-src 'none'"));
             assert!(!html.contains("<script"));
             assert!(NAVIGATE.contains(setup_page(app)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_targets_are_internal_and_the_guide_is_offline() {
+        for app in Browser::ALL {
+            let html = guide_html(app);
+            assert!(html.contains(setup_page(app)));
+            assert!(html.contains("default-src 'none'"));
+            assert!(!html.contains("<script"));
         }
     }
 }

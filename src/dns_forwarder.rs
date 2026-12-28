@@ -214,7 +214,8 @@ pub const LISTEN_PORT: u16 = 53;
 /// 97 = Block hyphenated Datadog intake hosts (exempting MCP connectors), add native Desktop disableEssentialTelemetry policy, and periodic relay telemetry hygiene.
 /// 98 = Add VS Code telemetry domain filtering, VS Code Crashpad relay hygiene, and CodexVscode PAID proxy allowlist.
 /// 99 = Allow quotty.exe through PAID loopback proxy strictly for active quota hosts (chatgpt.com, api.anthropic.com on :443).
-pub const RELAY_VERSION: u32 = 99;
+/// 100 = Ignore post-client-EOF upstream teardown errors in tls_pump and avoid blaming PAID servers for client/tunnel drops.
+pub const RELAY_VERSION: u32 = 100;
 
 /// Written where an unelevated relay can write and an unelevated unlocker can
 /// read. Absent means a relay from before versioning, i.e. older than anything.
@@ -653,7 +654,7 @@ pub(crate) fn free_checks_paused() -> bool {
     if log_dir().join("free-gemini-enabled").is_file() {
         return false;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if crate::browser_web::mode() == crate::browser_web::Mode::Free {
         return false;
     }
@@ -1108,7 +1109,7 @@ fn on_drops(count: usize, at: Instant, host: Option<&str>, answered_after: bool)
             stage: "tunnel".into(),
             status: 200,
             reason: "stream_eof".into(),
-            summary: "Запрос к модели через сервер PAID оборвался".into(),
+            summary: "Запрос к модели в режиме PAID оборвался".into(),
         });
         return;
     }
@@ -1498,7 +1499,13 @@ pub fn run_proxy_service() -> Result<(), String> {
     // macOS agy owns a separate authenticated listener for each launch.
     #[cfg(not(target_os = "macos"))]
     thread::spawn(|| {
-        if crate::paid::enabled() {
+        #[cfg(target_os = "linux")]
+        let want_warm = crate::paid::enabled()
+            || crate::paid_linux_entries::any_persistent_paid()
+            || crate::browser_web::mode() == crate::browser_web::Mode::Paid;
+        #[cfg(not(target_os = "linux"))]
+        let want_warm = crate::paid::enabled();
+        if want_warm {
             crate::paid::warm_routes();
         }
         if let Err(e) = proxy::run_paid() {
