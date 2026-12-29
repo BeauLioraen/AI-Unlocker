@@ -173,3 +173,18 @@ Deployment questions → Discussions; Bugs → Issues
 ## 📄 License
 ![License-Apache2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 [Apache-2.0](https://apache.org/licenses/LICENSE-2.0)
+
+
+## FAQ
+
+**Q: Is AI-Unlocker free for commercial use?**
+A: Yes! AI-Unlocker is licensed under the MIT License — do whatever you want.
+
+**Q: Which Java versions are supported?**
+A: Java 17 (LTS) and Java 21 (LTS). Older versions are not supported.
+
+**Q: Can I use AI-Unlocker with PostgreSQL instead of MySQL?**
+A: Absolutely. AI-Unlocker uses Spring Data JPA — any Hibernate-supported DB works.
+
+**Q: Where do I ask more questions?**
+A: Open a GitHub Issue or join our [Discord](https://discord.gg/AI-Unlocker).
