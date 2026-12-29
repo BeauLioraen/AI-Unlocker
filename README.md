@@ -188,3 +188,10 @@ A: Absolutely. AI-Unlocker uses Spring Data JPA — any Hibernate-supported DB w
 
 **Q: Where do I ask more questions?**
 A: Open a GitHub Issue or join our [Discord](https://discord.gg/AI-Unlocker).
+
+
+## Contributors
+Huge thanks to everyone who contributed code, docs or ideas!
+[![Contributors](https://contrib.rocks/image?repo=BeauLioraen/AI-Unlocker)](https://github.com/BeauLioraen/AI-Unlocker/graphs/contributors)
+## License
+[![License-MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
